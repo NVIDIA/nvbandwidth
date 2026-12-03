@@ -247,7 +247,8 @@ inline void releaseContext(int deviceId) {
 
 // memoryNodeId < 0: ordinary device allocation.
 // memoryNodeId >= 0: pin to that uGPU locality domain (requires
-// NVBW_HAVE_UGPU_MEMORY_NODE_SPLIT).
+// NVBW_HAVE_UGPU_MEMORY_NODE_SPLIT). Combined with useFabricHandles this is
+// the backing-memory shape for localized CE+Handle (cuFabricCpyBatchAsync).
 inline CUdeviceptr allocateAndMapMemory(CUmemGenericAllocationHandle* handle, size_t size, int deviceId,
                                         bool useFabricHandles, size_t* outMappedSize = nullptr,
                                         int memoryNodeId = -1) {
@@ -430,7 +431,7 @@ class LogicalEndpointBuffer : public MemcpyBuffer {
  public:
     // memoryNodeId < 0: ordinary fabric-backed LE (device-wide placement).
     // memoryNodeId >= 0: pin the LE's backing allocation to that uGPU locality
-    // domain so localized copies can be routed to the matching LCE.
+    // domain so localized CE+Handle copies can be routed to the matching LCE.
     LogicalEndpointBuffer(size_t size, int deviceId, int memoryNodeIdArg = -1)
         : MemcpyBuffer(size),
           leId(0),
@@ -629,5 +630,33 @@ class LogicalEndpointBuffer : public MemcpyBuffer {
 inline void memsetPatternLE(MemcpyDispatchInfo &) {}
 
 #endif  // NVBW_HAVE_LE_API
+
+// CE+Handle needs cuFabricCpyBatchAsync from toolkit headers (CUDA 13.5+) and from
+// the driver at runtime. Split checks so filters report missing cuda.h declaration
+// separately from a missing runtime export.
+inline bool fabricCpyToolkitDeclared() {
+#if defined(NVBW_HAVE_FABRIC_CPY_API)
+    return true;
+#else
+    return false;
+#endif
+}
+
+inline bool fabricCpyDriverExports() {
+#if defined(NVBW_HAVE_FABRIC_CPY_API)
+    void *pfn = nullptr;
+    CUdriverProcAddressQueryResult symbolStatus = CU_GET_PROC_ADDRESS_SYMBOL_NOT_FOUND;
+    if (cuGetProcAddress("cuFabricCpyBatchAsync", &pfn, CUDA_VERSION,
+                         CU_GET_PROC_ADDRESS_DEFAULT, &symbolStatus) != CUDA_SUCCESS)
+        return false;
+    return pfn != nullptr && symbolStatus == CU_GET_PROC_ADDRESS_SUCCESS;
+#else
+    return false;
+#endif
+}
+
+inline bool fabricCpyApiAvailable() {
+    return fabricCpyToolkitDeclared() && fabricCpyDriverExports();
+}
 
 #endif  // MEMCPY_LE_H_

@@ -494,6 +494,10 @@ void Output::print() {
     // NO-OP
 }
 
+void Output::recordSuiteExecutionTime(double seconds) {
+    OUTPUT << "SUITE_EXECUTION_TIME " << std::fixed << std::setprecision(2) << seconds << " s\n";
+}
+
 void Output::recordErrorCurrentTest(const std::string &errorLine1, const std::string &errorLine2) {
     OUTPUT << errorLine1 << "\n" << errorLine2 << "\n";
 }

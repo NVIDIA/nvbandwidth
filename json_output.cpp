@@ -16,6 +16,7 @@
  */
 
 #include <cassert>
+#include <cmath>
 #include <string>
 
 #include "common.h"
@@ -50,6 +51,7 @@ const std::string NVB_BUFFER_SIZE("bufferSize");
 const std::string NVB_TEST_SAMPLES("testSamples");
 const std::string NVB_USE_MEAN("useMean");
 const std::string NVB_BOUNCE_BUFFER_CONF_COMPUTE_MODE_ENABLED("bounceBufferConfComputeEnabled");
+const std::string NVB_SUITE_EXECUTION_TIME("suiteExecutionTimeSeconds");
 const std::string NVB_PASSED("Passed");
 const std::string NVB_RUNNING("Running");
 const std::string NVB_WAIVED("Waived");
@@ -190,6 +192,10 @@ void JsonOutput::addCudaAndDriverInfo(int cudaRuntimeVersion, int cudaDriverApiV
 
 void JsonOutput::addConfComputeInfo(bool bounceBufferConfComputeEnabled) {
     m_root[NVB_TITLE][NVB_BOUNCE_BUFFER_CONF_COMPUTE_MODE_ENABLED] = bounceBufferConfComputeEnabled;
+}
+
+void JsonOutput::recordSuiteExecutionTime(double seconds) {
+    m_root[NVB_TITLE][NVB_SUITE_EXECUTION_TIME] = std::round(seconds * 1000.0) / 1000.0;
 }
 
 void JsonOutput::recordDevices(int deviceCount) {

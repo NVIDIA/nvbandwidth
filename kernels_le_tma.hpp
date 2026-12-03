@@ -149,4 +149,9 @@ void launchMultimemReadKernelV4F32(
     CUstream stream
 );
 
+// Load the modules for kernels only their own translation unit can name. Both
+// need the device primary context bound.
+void preloadLeKernels();
+void preloadMultimemKernels();
+
 #endif  // KERNELS_LE_TMA_HPP_

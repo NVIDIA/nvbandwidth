@@ -20,6 +20,7 @@
 #include <cuda_runtime_api.h>
 #include <nvml.h>
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <iostream>
 #include <map>
@@ -102,6 +103,8 @@ std::vector<Testcase*> createNodeTestcases() {
         new OneToAllTransfer(CopyInitiator::SM, AccessType::Read),
         new HostDeviceLatencySM(),
         new DeviceToDeviceLatencySM(),
+        new HostDeviceTransfer(CopyInitiator::TMA, Direction::HostToDevice),
+        new HostDeviceTransfer(CopyInitiator::TMA, Direction::DeviceToHost),
         new DeviceToDeviceTransfer(CopyInitiator::TMA, AccessType::Read),
         new DeviceToDeviceTransfer(CopyInitiator::TMA, AccessType::Write),
         new DeviceToDeviceBidirTransfer(CopyInitiator::TMA, AccessType::Read),
@@ -109,6 +112,7 @@ std::vector<Testcase*> createNodeTestcases() {
         new DeviceLocalCopyTransfer(CopyInitiator::CE),
         new DeviceLocalCopyTransfer(CopyInitiator::SM),
         new DeviceLocalReadSM(),
+        new DeviceLocalReadTMA(),
         new DeviceLocalWriteSM(),
         new DeviceToDeviceLatencyTMA(),
         new DeviceLocalCopyTransfer(CopyInitiator::TMA),
@@ -835,6 +839,8 @@ static void assignLocalDevice() {
 #endif  // MULTINODE
 
 int main(int argc, char **argv) {
+    const auto suiteStart = std::chrono::steady_clock::now();
+
     env = Environment::create(argc, argv);
     env->initialize(argc, argv);
 
@@ -1004,13 +1010,13 @@ int main(int argc, char **argv) {
         .store_into(gSettings.disableNvlinkSMScheduling)
         .hidden();
     program.add_argument("--force-le-variant")
-        .help("Force Logical Endpoint (Handle) variant for TMA tests (auto-selected on future architectures). "
+        .help("Force Logical Endpoint (Handle) variant for CE/TMA tests (auto-selected on Rubin). "
               "Peer buffer is the LE; local/executing buffer is a raw device pointer "
-              "(Write: ptr->LE, Read: LE->ptr; LE-LE unsupported). CE always uses raw pointers.")
+              "(Write: ptr->LE, Read: LE->ptr; LE-LE unsupported)")
         .flag()
         .default_value(false);
     program.add_argument("--force-raw-pointer")
-        .help("Force raw pointer variant for TMA tests (auto-selected on Blackwell and older)")
+        .help("Force raw pointer variant for CE/TMA tests (auto-selected on Blackwell and older)")
         .flag()
         .default_value(false);
     bool forceNvmlFabricInfoFallback = false;
@@ -1038,6 +1044,12 @@ int main(int argc, char **argv) {
 
     gSettings.bufferSizeUserOverride = program.is_used("--bufferSize");
 
+    if (gSettings.loopCount == 0) {
+        output->recordError("--loopCount must be at least 1");
+        output->print();
+        return 1;
+    }
+
     const bool forceLE = program.get<bool>("--force-le-variant");
     const bool forceRaw = program.get<bool>("--force-raw-pointer");
     if (forceLE && forceRaw) {
@@ -1047,8 +1059,10 @@ int main(int argc, char **argv) {
     }
     if (forceLE) {
         gSettings.bufferType = BufferType::LE;
+        gSettings.bufferTypeUserOverride = true;
     } else if (forceRaw) {
         gSettings.bufferType = BufferType::Pointer;
+        gSettings.bufferTypeUserOverride = true;
     }
 
     // Handle legacy format flag (backward compatibility)
@@ -1116,9 +1130,15 @@ int main(int argc, char **argv) {
     worldSize = deviceCount;
 #endif
 
+    // Auto-select LE only when every device is Rubin; keep the raw-pointer default
+    // elsewhere. Rubin is identified solely via the NVML architecture enum -- SM
+    // (compute-capability) numbers cannot be used because Rubin and Blackwell SKUs
+    // interleave SM ranges (Blackwell alone spans sm_100 and sm_120/121), so there
+    // is no monotonic SM signature for Rubin. If NVML cannot classify a device we
+    // leave the default rather than guess.
     if (!forceLE && !forceRaw && leBufferSupportedOnAllDevices()) {
-        bool allLeDefaultArch = (deviceCount > 0);
-        for (int i = 0; i < deviceCount && allLeDefaultArch; i++) {
+        bool allRubin = (deviceCount > 0);
+        for (int i = 0; i < deviceCount && allRubin; i++) {
             nvmlDevice_t nvmlDev;
             char pciBusId[NVML_DEVICE_PCI_BUS_ID_BUFFER_SIZE] = {};
             nvmlDeviceArchitecture_t arch = NVML_DEVICE_ARCH_UNKNOWN;
@@ -1126,9 +1146,9 @@ int main(int argc, char **argv) {
                 nvmlDeviceGetHandleByPciBusId(pciBusId, &nvmlDev) == NVML_SUCCESS) {
                 nvmlDeviceGetArchitecture(nvmlDev, &arch);
             }
-            if (arch != NVML_DEVICE_ARCH_RUBIN) allLeDefaultArch = false;
+            if (arch != NVML_DEVICE_ARCH_RUBIN) allRubin = false;
         }
-        if (allLeDefaultArch) gSettings.bufferType = BufferType::LE;
+        if (allRubin) gSettings.bufferType = BufferType::LE;
     }
 
     if (hasGpuPair()) {
@@ -1287,6 +1307,9 @@ int main(int argc, char **argv) {
             runTestcase(testcases, testcaseIndex);
         }
     }
+
+    output->recordSuiteExecutionTime(
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - suiteStart).count());
 
     output->print();
 

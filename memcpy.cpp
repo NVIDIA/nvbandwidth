@@ -25,6 +25,7 @@
 #include "kernels.cuh"
 #include "kernels_le_tma.hpp"
 #include "vector_types.h"
+#include <algorithm>
 #include <cassert>
 
 #ifndef _WIN32
@@ -325,51 +326,73 @@ void memcmpBufferPatternHelper(CUstream stream, const MemcpyBuffer *memcpyBuffer
     return memcmpPatternHelper(stream, memcpyBuffer->getBuffer(), memcpyBuffer->getStagingBuffer(), size, seed, compareKernel, nodeHelper);
 }
 
+static void localizedMemsetBuffer(const MemcpyBuffer& buf, size_t size,
+                                  unsigned int seed, bool useHandle,
+                                  const std::shared_ptr<NodeHelper>& nodeHelper) {
+    if (useHandle && buf.getLeId() != MemcpyBuffer::LE_ID_NONE) {
+        if (buf.getDevicePtr() == 0) return;
+        memsetPatternHelperLE(CU_STREAM_PER_THREAD, &buf, size, seed, nodeHelper);
+        return;
+    }
+    memsetPatternHelper(CU_STREAM_PER_THREAD, &buf, size, seed, nodeHelper);
+}
+
+static void localizedMemcmpBuffer(const MemcpyBuffer& buf, size_t size,
+                                  unsigned int seed, bool useHandle,
+                                  const std::shared_ptr<NodeHelper>& nodeHelper) {
+    if (useHandle && buf.getLeId() != MemcpyBuffer::LE_ID_NONE) {
+        if (buf.getDevicePtr() == 0) return;
+        memcmpPatternHelper(CU_STREAM_PER_THREAD, buf.getDevicePtr(), MEMCMP_NO_STAGING,
+                            size, seed, memcmpKernel, nodeHelper);
+        return;
+    }
+    memcmpBufferPatternHelper(CU_STREAM_PER_THREAD, &buf, size, seed, memcmpKernel, nodeHelper);
+}
+
 void memsetLocalizedConcurrentOwnedBuffer(const MemcpyBuffer& buf, size_t size,
-                                          unsigned int seed) {
+                                          unsigned int seed, bool useHandle) {
     auto nodeHelper = std::make_shared<NodeHelperSingle>();
     CUcontext prevCtx = nullptr;
     CU_ASSERT(cuCtxGetCurrent(&prevCtx));
     CU_ASSERT(cuCtxSetCurrent(buf.getPrimaryCtx()));
-    memsetPatternHelper(CU_STREAM_PER_THREAD, &buf, size, seed, nodeHelper);
+    localizedMemsetBuffer(buf, size, seed, useHandle, nodeHelper);
     CU_ASSERT(cuCtxSetCurrent(prevCtx));
 }
 
 void memcmpLocalizedConcurrentOwnedBuffer(const MemcpyBuffer& buf, size_t size,
-                                          unsigned int seed) {
+                                          unsigned int seed, bool useHandle) {
     auto nodeHelper = std::make_shared<NodeHelperSingle>();
     CUcontext prevCtx = nullptr;
     CU_ASSERT(cuCtxGetCurrent(&prevCtx));
     CU_ASSERT(cuCtxSetCurrent(buf.getPrimaryCtx()));
-    memcmpBufferPatternHelper(CU_STREAM_PER_THREAD, &buf, size, seed, memcmpKernel, nodeHelper);
+    localizedMemcmpBuffer(buf, size, seed, useHandle, nodeHelper);
     CU_ASSERT(cuCtxSetCurrent(prevCtx));
 }
 
 void prepareLocalizedConcurrentCeCopy(const MemcpyBuffer& memcpySrc,
                                       const MemcpyBuffer& memcpyDst,
-                                      size_t copySize) {
+                                      size_t copySize, bool useHandle) {
     if (gSettings.skipVerification) return;
     auto nodeHelper = std::make_shared<NodeHelperSingle>();
     CUcontext prevCtx = nullptr;
     CU_ASSERT(cuCtxGetCurrent(&prevCtx));
     CU_ASSERT(cuCtxSetCurrent(memcpyDst.getPrimaryCtx()));
-    memsetPatternHelper(CU_STREAM_PER_THREAD, &memcpyDst, copySize, 0xCAFEBABE, nodeHelper);
+    localizedMemsetBuffer(memcpyDst, copySize, 0xCAFEBABE, useHandle, nodeHelper);
     CU_ASSERT(cuCtxSetCurrent(memcpySrc.getPrimaryCtx()));
-    memsetPatternHelper(CU_STREAM_PER_THREAD, &memcpySrc, copySize, 0xBAADF00D, nodeHelper);
+    localizedMemsetBuffer(memcpySrc, copySize, 0xBAADF00D, useHandle, nodeHelper);
     CU_ASSERT(cuCtxSetCurrent(prevCtx));
 }
 
 void verifyLocalizedConcurrentCeCopy(const MemcpyBuffer& memcpySrc,
                                      const MemcpyBuffer& memcpyDst,
-                                     size_t copySize) {
+                                     size_t copySize, bool useHandle) {
     (void)memcpySrc;
     if (gSettings.skipVerification) return;
     auto nodeHelper = std::make_shared<NodeHelperSingle>();
     CUcontext prevCtx = nullptr;
     CU_ASSERT(cuCtxGetCurrent(&prevCtx));
     CU_ASSERT(cuCtxSetCurrent(memcpyDst.getPrimaryCtx()));
-    memcmpBufferPatternHelper(CU_STREAM_PER_THREAD, &memcpyDst, copySize, 0xBAADF00D,
-                              memcmpKernel, nodeHelper);
+    localizedMemcmpBuffer(memcpyDst, copySize, 0xBAADF00D, useHandle, nodeHelper);
     CU_ASSERT(cuCtxSetCurrent(prevCtx));
 }
 
@@ -716,6 +739,28 @@ void MemcpyOperation::recordCoefficientOfVariation(double cv) {
 }
 
 
+MemcpyDescriptor MemcpyOperation::describeCopy(const MemcpyDispatchInfo &info, int i,
+                                               size_t copySize,
+                                               unsigned long long passes) const {
+    MemcpyDescriptor desc(info.dstBuffers[i]->getBuffer(), info.srcBuffers[i]->getBuffer(),
+                          info.streams[i], copySize, passes,
+                          info.srcBuffers[i]->getLeId(), info.dstBuffers[i]->getLeId());
+    desc.useNvlinkUtilScheduling = useNvlinkUtilScheduling_;
+    desc.geometry = info.geometries[i];
+    desc.pairIndex = i;
+
+    const MemcpyBuffer *srcBuffer = info.srcBuffers[i];
+    const MemcpyBuffer *dstBuffer = info.dstBuffers[i];
+    bool sameDevice = srcBuffer->isDeviceMemory() && dstBuffer->isDeviceMemory() &&
+                      srcBuffer->getBufferIdx() == dstBuffer->getBufferIdx();
+#ifdef MULTINODE
+    // Device indices repeat across ranks.
+    sameDevice = sameDevice && srcBuffer->getMPIRank() == dstBuffer->getMPIRank();
+#endif
+    desc.srcSharesDeviceWithDst = sameDevice;
+    return desc;
+}
+
 std::vector<double> MemcpyOperation::doMemcpyCore(MemcpyDispatchInfo &info) {
     std::vector<CUstream> streams(info.srcBuffers.size());
     std::vector<CUevent> warmupDoneEvents(info.srcBuffers.size());
@@ -730,6 +775,16 @@ std::vector<double> MemcpyOperation::doMemcpyCore(MemcpyDispatchInfo &info) {
     PerformanceStatistic sumBandwidthStat;
     CUevent totalEnd;
     std::vector<size_t> finalCopySize(info.srcBuffers.size());
+
+    // contexts[i] is the executing device's primary context, so copies with the
+    // same context launch their grids on the same SMs.
+    std::vector<unsigned int> copiesPerContext(info.contexts.size(), 1);
+    for (size_t i = 0; i < info.contexts.size(); i++) {
+        copiesPerContext[i] = static_cast<unsigned int>(
+            std::count(info.contexts.begin(), info.contexts.end(), info.contexts[i]));
+        VERBOSE << "Copy " << i << ": " << copiesPerContext[i]
+                << " concurrent copies on its device\n";
+    }
 
     for (int i = 0; i < info.srcBuffers.size(); i++) {
         CU_ASSERT(cuCtxSetCurrent(info.contexts[i]));
@@ -753,10 +808,13 @@ std::vector<double> MemcpyOperation::doMemcpyCore(MemcpyDispatchInfo &info) {
         // Get the final copy size that will be used.
         // CE and SM copy sizes will differ due to possible truncation
         // during SM copies.
-        finalCopySize[i] = memcpyInitiator->getAdjustedCopySize(
+        SmGeometry geometry = memcpyInitiator->planCopy(
             info.srcBuffers[i]->getBufferSize(),
             info.dstBuffers[i]->getBufferSize(),
-            streams[i]);
+            streams[i],
+            copiesPerContext[i]);
+        finalCopySize[i] = geometry.adjustedSize;
+        info.geometries.push_back(geometry);
         info.adjustedCopySizes.push_back(finalCopySize[i]);
     }
     info.nodeHelper = nodeHelper;
@@ -784,10 +842,8 @@ std::vector<double> MemcpyOperation::doMemcpyCore(MemcpyDispatchInfo &info) {
             }
 
             // warmup: pass nullptr so verification buffers are not polluted (memcmpPattern checks measurement data)
-            MemcpyDescriptor desc(info.dstBuffers[i]->getBuffer(), info.srcBuffers[i]->getBuffer(),
-                                  info.streams[i], info.srcBuffers[i]->getBufferSize(), kWarmupCount,
-                                  info.srcBuffers[i]->getLeId(), info.dstBuffers[i]->getLeId());
-            desc.useNvlinkUtilScheduling = useNvlinkUtilScheduling_;
+            MemcpyDescriptor desc = describeCopy(info, i, info.srcBuffers[i]->getBufferSize(),
+                                                 kWarmupCount);
             memcpyInitiator->memcpyFunc(desc, nullptr);
             CU_ASSERT(cuEventRecord(warmupDoneEvents[i], info.streams[i]));
         }
@@ -814,10 +870,7 @@ std::vector<double> MemcpyOperation::doMemcpyCore(MemcpyDispatchInfo &info) {
             CU_ASSERT(cuCtxSetCurrent(info.contexts[i]));
             size_t copySize = info.adjustedCopySizes[i];
 
-            MemcpyDescriptor desc(info.dstBuffers[i]->getBuffer(), info.srcBuffers[i]->getBuffer(),
-                                  info.streams[i], copySize, loopCount,
-                                  info.srcBuffers[i]->getLeId(), info.dstBuffers[i]->getLeId());
-            desc.useNvlinkUtilScheduling = useNvlinkUtilScheduling_;
+            MemcpyDescriptor desc = describeCopy(info, i, copySize, loopCount);
             adjustedCopySizes[i] = memcpyInitiator->memcpyFunc(desc, &info);
             info.adjustedCopySizes[i] = adjustedCopySizes[i];  // Update with actual truncated size
             CU_ASSERT(cuEventRecord(endEvents[i], info.streams[i]));
@@ -927,14 +980,31 @@ size_t MemcpyInitiatorSM::memcpyFunc(MemcpyDescriptor &desc, MemcpyDispatchInfo*
     return copyKernel(desc);
 }
 
-size_t MemcpyInitiatorSMReadOnly::getAdjustedCopySize(size_t srcSize, size_t dstSize, CUstream stream) {
+SmGeometry MemcpyInitiatorSMReadOnly::planCopy(size_t srcSize, size_t dstSize, CUstream stream, unsigned int /*concurrentCopies*/) {
     // Read-only test: only src buffer is accessed, so adjust based on srcSize only
-    return MemcpyInitiatorSM::getAdjustedCopySize(srcSize, srcSize, stream);
+    (void)dstSize;
+    // readOnlyKernel launches this grid at every buffer size, and memcmpPattern
+    // derives its sample indices from adjustedSize.
+    return smReadPlan(srcSize, smCountForStream(stream), threadsPerBlock);
 }
 
 size_t MemcpyInitiatorSMReadOnly::memcpyFunc(MemcpyDescriptor &desc, MemcpyDispatchInfo* info) {
     CUdeviceptr d_verify = 0;
-    size_t result = readOnlyKernel(desc, &d_verify);
+    size_t result = readOnlyKernel(desc, info ? &d_verify : nullptr);
+    if (info) {
+        info->verificationBuffers.push_back(d_verify);
+        info->verificationSizes.push_back(result);
+    }
+    return result;
+}
+
+SmGeometry MemcpyInitiatorTMAReadOnly::planCopy(size_t srcSize, size_t dstSize, CUstream stream, unsigned int /*concurrentCopies*/) {
+    return srcSize;
+}
+
+size_t MemcpyInitiatorTMAReadOnly::memcpyFunc(MemcpyDescriptor &desc, MemcpyDispatchInfo* info) {
+    CUdeviceptr d_verify = 0;
+    size_t result = readOnlyKernelTMA(desc, info ? &d_verify : nullptr);
     if (info) {
         info->verificationBuffers.push_back(d_verify);
         info->verificationSizes.push_back(result);
@@ -1028,12 +1098,20 @@ void MemcpyInitiatorSMReadOnly::memcmpPattern(MemcpyDispatchInfo &info) const {
     info.verificationSizes.clear();
 }
 
-size_t MemcpyInitiatorSMWriteOnly::getAdjustedCopySize(size_t srcSize, size_t dstSize, CUstream stream) {
-    // Write-only test: only dst buffer is accessed, so adjust based on dstSize only
-    return MemcpyInitiatorSM::getAdjustedCopySize(dstSize, dstSize, stream);
+SmGeometry MemcpyInitiatorSMWriteOnly::planCopy(size_t srcSize, size_t dstSize, CUstream stream, unsigned int /*concurrentCopies*/) {
+    // Write-only test: only dst buffer is accessed, so adjust based on dstSize only.
+    // Mirrors writeOnlyKernel's truncation.
+    int numSm = smCountForStream(stream);
+    unsigned int totalThreadCount =
+        writeOnlyBlockCount(dstSize, numSm, threadsPerBlock, blocksPerSm) * threadsPerBlock;
+    size_t sizeInElement = dstSize / sizeof(uint4);
+    sizeInElement = totalThreadCount * (sizeInElement / totalThreadCount);
+    return sizeInElement * sizeof(uint4);
 }
 
 size_t MemcpyInitiatorSMWriteOnly::memcpyFunc(MemcpyDescriptor &desc, MemcpyDispatchInfo* info) {
+    desc.threadsPerBlock = threadsPerBlock;
+    desc.blocksPerSm = blocksPerSm;
     return writeOnlyKernel(desc);
 }
 
@@ -1080,7 +1158,8 @@ void MemcpyInitiatorSMWriteOnly::memcmpPattern(MemcpyDispatchInfo &info) const {
             info.streams[i],
             info.dstBuffers[i]->getBuffer(),
             bufferElements,
-            numThreadPerBlock,
+            threadsPerBlock,
+            blocksPerSm,
             expectedIteration,
             (CUdeviceptr)d_errorCount));
         CU_ASSERT(info.nodeHelper->streamSynchronizeWrapper(info.streams[i]));
@@ -1101,10 +1180,9 @@ void MemcpyInitiatorSMWriteOnly::memcmpPattern(MemcpyDispatchInfo &info) const {
     }
 }
 
-size_t MemcpyInitiatorSM::getAdjustedCopySize(size_t srcSize, size_t dstSize, CUstream stream) {
+SmGeometry MemcpyInitiatorSM::planCopy(size_t srcSize, size_t dstSize, CUstream stream, unsigned int concurrentCopies) {
     ASSERT(srcSize == dstSize);
     int numSm = smCountForStream(stream);
-    unsigned int totalThreadCount = numSm * threadsPerBlock;
     // We want to calculate the exact copy sizes that will be
     // used by the copy kernels.
     if (srcSize < (smallBufferThreshold * _MiB)) {
@@ -1112,22 +1190,45 @@ size_t MemcpyInitiatorSM::getAdjustedCopySize(size_t srcSize, size_t dstSize, CU
         int numUint4 = srcSize / sizeof(uint4);
         return numUint4 * sizeof(uint4);
     }
-    // adjust size to elements (size is multiple of MB, so no truncation here)
-    size_t sizeInElement = srcSize / sizeof(uint4);
-    // this truncates the copy
-    sizeInElement = totalThreadCount * (sizeInElement / totalThreadCount);
-    return sizeInElement * sizeof(uint4);
+    return smCopyPlan(srcSize, numSm, threadsPerBlock, concurrentCopies);
 }
 
 size_t MemcpyInitiatorCE::memcpyFunc(MemcpyDescriptor &desc, MemcpyDispatchInfo* info) {
     (void)info;
-    // CE copies raw pointers only. A Handle (LE) operand would need
-    // cuFabricCpyBatchAsync, which is not used here, and handing a peer fabric VA
-    // to cuMemcpyAsync is not a supported substitute. Handle buffers are reserved
-    // for the TMA initiator, so CE should never be dispatched against one.
-    ASSERT(desc.srcLeId == MemcpyBuffer::LE_ID_NONE &&
-           desc.dstLeId == MemcpyBuffer::LE_ID_NONE &&
-           "CE copies do not support Handle (LE) buffers");
+#ifdef NVBW_HAVE_FABRIC_CPY_API
+    // Handle (LE) variant (--force-le-variant or the architecture default): CE must copy via
+    // cuFabricCpyBatchAsync with a pointer operand and an LE id. Passing the peer
+    // fabric VA to cuMemcpyAsync is not the supported CE+Handle path (LE↔LE is
+    // also rejected by the driver). Requires toolkit headers that declare the API
+    // (CUDA 13.5+); older toolkits waive via filterSupportsHandleCopy().
+    if (desc.srcLeId != MemcpyBuffer::LE_ID_NONE ||
+        desc.dstLeId != MemcpyBuffer::LE_ID_NONE) {
+        ASSERT(desc.srcLeId == MemcpyBuffer::LE_ID_NONE ||
+               desc.dstLeId == MemcpyBuffer::LE_ID_NONE);
+        ASSERT(fabricCpyApiAvailable() &&
+               "CE+Handle dispatched without cuFabricCpyBatchAsync; filter should have waived");
+        CUDA_FABRIC_COPY_BATCH_OP op = {};
+        op.size = desc.copySize;
+        if (desc.srcLeId != MemcpyBuffer::LE_ID_NONE) {
+            op.src.type = CU_FABRIC_COPY_OPERAND_TYPE_LOGICAL_ENDPOINT;
+            op.src.op.le.id = static_cast<CUlogicalEndpointId>(desc.srcLeId);
+        } else {
+            op.src.type = CU_FABRIC_COPY_OPERAND_TYPE_POINTER;
+            op.src.op.ptr.ptr = desc.src;
+        }
+        if (desc.dstLeId != MemcpyBuffer::LE_ID_NONE) {
+            op.dst.type = CU_FABRIC_COPY_OPERAND_TYPE_LOGICAL_ENDPOINT;
+            op.dst.op.le.id = static_cast<CUlogicalEndpointId>(desc.dstLeId);
+        } else {
+            op.dst.type = CU_FABRIC_COPY_OPERAND_TYPE_POINTER;
+            op.dst.op.ptr.ptr = desc.dst;
+        }
+        for (unsigned int l = 0; l < desc.loopCount; l++) {
+            CU_ASSERT(cuFabricCpyBatchAsync(1, &op, /*flags=*/0, desc.stream));
+        }
+        return desc.copySize;
+    }
+#endif
     for (unsigned int l = 0; l < desc.loopCount; l++) {
         CU_ASSERT(cuMemcpyAsync(desc.dst, desc.src, desc.copySize, desc.stream));
     }
@@ -1135,18 +1236,17 @@ size_t MemcpyInitiatorCE::memcpyFunc(MemcpyDescriptor &desc, MemcpyDispatchInfo*
     return desc.copySize;
 }
 
-size_t MemcpyInitiatorCE::getAdjustedCopySize(size_t srcSize, size_t dstSize, CUstream stream) {
+SmGeometry MemcpyInitiatorCE::planCopy(size_t srcSize, size_t dstSize, CUstream stream, unsigned int /*concurrentCopies*/) {
     ASSERT(srcSize == dstSize);
     // CE does not change/truncate buffer size
     return srcSize;
 }
 
-
 size_t MemcpyInitiatorMultimemWrite::memcpyFunc(MemcpyDescriptor &desc, MemcpyDispatchInfo* info) {
     return multicastCopy(desc.dst, desc.src, desc.copySize, desc.stream, desc.loopCount);
 }
 
-size_t MemcpyInitiatorMultimemWrite::getAdjustedCopySize(size_t srcSize, size_t dstSize, CUstream stream) {
+SmGeometry MemcpyInitiatorMultimemWrite::planCopy(size_t srcSize, size_t dstSize, CUstream stream, unsigned int /*concurrentCopies*/) {
     ASSERT(srcSize == dstSize);
     ASSERT(srcSize % 16 == 0);  // multimem_st_128 requires 16-byte granularity
     return srcSize;
@@ -1161,7 +1261,7 @@ size_t MemcpyInitiatorMultimemReadV4F32::memcpyFunc(MemcpyDescriptor &desc, Memc
     return desc.copySize;
 }
 
-size_t MemcpyInitiatorMultimemReadV4F32::getAdjustedCopySize(size_t srcSize, size_t dstSize, CUstream) {
+SmGeometry MemcpyInitiatorMultimemReadV4F32::planCopy(size_t srcSize, size_t dstSize, CUstream, unsigned int /*concurrentCopies*/) {
     ASSERT(srcSize == dstSize);
     ASSERT(srcSize % 16 == 0);
     return srcSize;
@@ -1249,7 +1349,7 @@ size_t MemcpyInitiatorTMA::memcpyFunc(MemcpyDescriptor &desc, MemcpyDispatchInfo
     return copyKernelTMA(desc);
 }
 
-size_t MemcpyInitiatorTMA::getAdjustedCopySize(size_t srcSize, size_t dstSize, CUstream stream) {
+SmGeometry MemcpyInitiatorTMA::planCopy(size_t srcSize, size_t dstSize, CUstream stream, unsigned int /*concurrentCopies*/) {
     ASSERT(srcSize == dstSize);
     return srcSize;
 }
@@ -1376,9 +1476,59 @@ unsigned long long MemcpyInitiatorTMA::getAdjustedBandwidth(unsigned long long b
     return bandwidth;
 }
 
-size_t MemcpyInitiatorSMOneToAll::memcpyFunc(MemcpyDescriptor &desc, MemcpyDispatchInfo* info) {
-    desc.threadsPerBlock = threadsPerBlock;
-    return copyKernel(desc);
+size_t MemcpyInitiatorSMOneToAll::memcpyFunc(MemcpyDescriptor &desc, MemcpyDispatchInfo* /*info*/) {
+    if (fusedDsts_.empty()) {
+        return copyKernel(desc);
+    }
+    // Pair 0 issues the one launch that covers them all. The others wait on it,
+    // so their end events still time their copy and report its size.
+    if (desc.pairIndex != 0) {
+        CU_ASSERT(cuStreamWaitEvent(desc.stream, fusedDone_, 0));
+        return fusedSizes_[desc.pairIndex];
+    }
+
+    size_t copySize = copyKernelFused(desc, fusedDsts_, fusedSrcs_);
+    CU_ASSERT(cuEventRecord(fusedDone_, desc.stream));
+    return copySize;
+}
+
+// Built once, so the warmup passes fuse the same way the measured ones do.
+void MemcpyInitiatorSMOneToAll::prepareResources(MemcpyDispatchInfo &info) {
+    ASSERT(fusedDone_ == nullptr && fusedDsts_.empty());
+    if (!canFuse(&info)) {
+        return;
+    }
+
+    CU_ASSERT(cuCtxSetCurrent(info.contexts[0]));
+    CU_ASSERT(cuEventCreate(&fusedDone_, CU_EVENT_DEFAULT));
+
+    for (size_t i = 0; i < info.srcBuffers.size(); i++) {
+        fusedDsts_.push_back(info.dstBuffers[i]->getBuffer());
+        fusedSrcs_.push_back(info.srcBuffers[i]->getBuffer());
+        fusedSizes_.push_back(info.geometries[i].adjustedSize);
+    }
+}
+
+void MemcpyInitiatorSMOneToAll::releaseResources(MemcpyDispatchInfo & /*info*/) {
+    fusedDsts_.clear();
+    fusedSrcs_.clear();
+    fusedSizes_.clear();
+    if (fusedDone_ != nullptr) {
+        CU_ASSERT(cuEventDestroy(fusedDone_));
+        fusedDone_ = nullptr;
+    }
+}
+
+bool MemcpyInitiatorSMOneToAll::canFuse(const MemcpyDispatchInfo* info) const {
+    if (info == nullptr || info->srcBuffers.size() < 2 ||
+        info->srcBuffers.size() > kMaxFusedPairs) {
+        return false;
+    }
+    for (size_t i = 0; i < info->contexts.size(); i++) {
+        if (info->contexts[i] != info->contexts[0]) return false;
+    }
+    // One context and equal-sized buffers give every pair the same plan.
+    return info->geometries[0].numBlocks > 0;
 }
 
 #ifdef NVBW_HAVE_UGPU_MEMORY_NODE_SPLIT

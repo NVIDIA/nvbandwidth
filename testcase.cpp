@@ -169,10 +169,38 @@ FilterResult Testcase::filterSupportsLogicalEndpoint() {
     return FilterResult::pass();
 }
 
-// Prerequisites for running an initiator against Handle (LE) buffers. Only TMA
-// uses them, via fabric kernels, so LE support is the whole requirement.
-FilterResult Testcase::filterSupportsHandleCopy() {
-    return filterSupportsLogicalEndpoint();
+// Prerequisites for running an initiator against Handle (LE) buffers. CE needs
+// cuFabricCpyBatchAsync in the toolkit headers and exported by the driver; TMA
+// uses fabric kernels and needs only LE support.
+FilterResult Testcase::filterSupportsHandleCopy(CopyInitiator initiator) {
+    auto le = filterSupportsLogicalEndpoint();
+    if (!le) return le;
+    if (initiator == CopyInitiator::CE) {
+        if (!fabricCpyToolkitDeclared()) {
+            return FilterResult::waive(
+                "toolkit cuda.h does not declare cuFabricCpyBatchAsync "
+                "(CUDA 13.5+ required for CE+Handle copies)");
+        }
+        if (!fabricCpyDriverExports()) {
+            return FilterResult::waive(
+                "driver does not export cuFabricCpyBatchAsync (required for CE+Handle copies)");
+        }
+    }
+    return FilterResult::pass();
+}
+
+FilterResult Testcase::filterSupportsLeOwnerDeviceAccess() {
+#ifdef NVBW_HAVE_LE_API
+    if (!leOwnerDeviceAccessSupportedOnAllDevices()) {
+        return FilterResult::waive(
+            "logical endpoint unicast access on owner device not supported "
+            "(CU_DEVICE_ATTRIBUTE_LOGICAL_ENDPOINT_UNICAST_ACCESS_ON_OWNER_DEVICE_SUPPORTED); "
+            "same-device / loopback LE requires a GFM hook");
+    }
+    return FilterResult::pass();
+#else
+    return FilterResult::waive("logical endpoint not supported on this system");
+#endif
 }
 
 FilterResult Testcase::filterBounceBufferConfComputeEnabled() {
