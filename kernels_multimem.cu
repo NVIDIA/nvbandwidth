@@ -152,3 +152,9 @@ void launchMultimemReadKernelV4F32(
     CUDA_ASSERT(cudaLaunchKernel((void*)multimemReadKernelV4F32, dim3(numBlocks),
                     dim3(MC_READ_THREADS), args, 0, stream));
 }
+
+// Called by preloadLeKernels(), with the device primary context already bound.
+void preloadMultimemKernels() {
+    cudaFuncAttributes unused;
+    cudaFuncGetAttributes(&unused, multimemReadKernelV4F32);
+}

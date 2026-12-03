@@ -37,6 +37,7 @@ double leLaunchE2ELatencyUblkcpGSCounted(CUdeviceptr, CUdeviceptr, CUdeviceptr, 
 
 }  // extern "C"
 
+void preloadLeKernels() {}
 void leLaunchWriteMulticastKernel(CUdeviceptr, unsigned int, size_t, unsigned long long, CUstream) {}
 void leLaunchReduceMulticastKernel(unsigned int, CUdeviceptr, size_t, unsigned long long, CUstream) {}
 void launchMultimemWriteKernel(CUdeviceptr, CUdeviceptr, size_t, unsigned long long, CUstream) {}

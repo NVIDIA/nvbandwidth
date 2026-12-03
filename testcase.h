@@ -181,38 +181,42 @@ class WriteAccessStrategy : public DeviceToDeviceAccessStrategy {
 // strategy used for device-to-device buffer ordering.
 std::unique_ptr<DeviceToDeviceAccessStrategy> createDeviceToDeviceAccessStrategy(AccessType accessType);
 
-// Shown in --list generateDesc for TMA paths that use LEBufferStrategy under
-// --force-le-variant.
+// Shown in --list generateDesc for CE/TMA paths that use LEBufferStrategy /
+// localized peer-LE allocation under --force-le-variant.
 inline const char* handlePeerBufferConventionNote() {
     return "With --force-le-variant (Handle), the peer buffer is a Logical Endpoint "
            "and the local/executing buffer is a raw device pointer. Write copies "
            "ptr->LE; Read copies LE->ptr. LE-LE copies are unsupported.";
 }
 
-// Handle (Logical Endpoint) buffers for single-node TMA tests.
+// Handle (Logical Endpoint) buffers for single-node CE/TMA tests.
 // Auto-selected from the device architecture (see nvbandwidth.cpp) or forced
 // via --force-le-variant / --force-raw-pointer.
-//
-// CE is deliberately excluded: a CE copy against a Handle operand requires
-// cuFabricCpyBatchAsync (CUDA 13.5+), so CE stays on raw pointers here.
 inline bool initiatorUsesHandleBuffers(CopyInitiator initiator) {
     return gSettings.bufferType == BufferType::LE &&
-           initiator == CopyInitiator::TMA;
+           (initiator == CopyInitiator::TMA || initiator == CopyInitiator::CE);
 }
 
-// Handle (Logical Endpoint) for multinode_* TMA tests. Use this from
+// Handle (Logical Endpoint) for multinode_* CE/TMA tests. Use this from
 // multinode_testcases.cpp instead of initiatorUsesHandleBuffers().
 inline bool multinodeInitiatorUsesHandleBuffers(CopyInitiator initiator) {
     return gSettings.bufferType == BufferType::LE &&
-           initiator == CopyInitiator::TMA;
+           (initiator == CopyInitiator::TMA || initiator == CopyInitiator::CE);
 }
 
-// One raw CE copy. Shared by the single-node and multinode localized concurrent
-// paths, which drive the copies themselves instead of going through
-// MemcpyOperation.
-inline void submitLocalizedCeCopy(const MemcpyBuffer& src, const MemcpyBuffer& dst,
+// One CE copy: Handle -> cuFabricCpyBatchAsync via MemcpyInitiatorCE; raw -> cuMemcpyAsync.
+// Shared by the single-node and multinode localized concurrent paths, which drive
+// the copies themselves instead of going through MemcpyOperation.
+inline void submitLocalizedCeCopy(MemcpyInitiatorCE& ceInitiator, bool useHandle,
+                                  const MemcpyBuffer& src, const MemcpyBuffer& dst,
                                   size_t size, CUstream stream) {
-    CU_ASSERT(cuMemcpyAsync(dst.getBuffer(), src.getBuffer(), size, stream));
+    if (useHandle) {
+        MemcpyDescriptor desc(dst.getBuffer(), src.getBuffer(), stream, size,
+                              /*loopCount=*/1, src.getLeId(), dst.getLeId());
+        ceInitiator.memcpyFunc(desc, nullptr);
+    } else {
+        CU_ASSERT(cuMemcpyAsync(dst.getBuffer(), src.getBuffer(), size, stream));
+    }
 }
 
 // Runs N concurrent streams and returns their aggregate bandwidth (GB/s). The
@@ -508,7 +512,10 @@ class Testcase {
     static FilterResult filterSupportsTMA();
     static FilterResult filterSupportsUBLKCP();
     static FilterResult filterSupportsLogicalEndpoint();
-    static FilterResult filterSupportsHandleCopy();
+    static FilterResult filterSupportsHandleCopy(CopyInitiator initiator);
+    // Same-device / loopback unicast LE (owner-device access). Used by local
+    // Handle copies only; cross-device LE does not require this.
+    static FilterResult filterSupportsLeOwnerDeviceAccess();
     static FilterResult filterBounceBufferConfComputeEnabled();
 #ifdef MULTINODE
     static void addRequiredFabricCliqueType(std::vector<FabricCliqueType> &types, FabricCliqueType type);
@@ -781,9 +788,13 @@ class DeviceLocalCopyTransfer : public Testcase {
     FilterResult filter() override;
 
  private:
-    // These tests always use raw pointers: a same-device Handle destination is an
-    // LE owned by the copying device, so the copy would leave the die and return
-    // through the switch, which is not local bandwidth.
+    // A same-device Handle destination is an LE owned by the copying device, so
+    // the copy leaves the die and returns through the switch. These tests stay on
+    // raw pointers under the Rubin Handle default and need an explicit
+    // --force-le-variant, unlike the peer CE/TMA tests. Answered on use, not in
+    // the constructor: createNodeTestcases() runs before the command line is
+    // parsed, so gSettings.bufferType is not yet known here.
+    bool useHandleBuffers() const;
     MemcpyInitiator* createMemcpyInitiator() const;
     static std::string generateKey(CopyInitiator initiator);
     static std::string generateDesc(CopyInitiator initiator);
@@ -797,6 +808,16 @@ class DeviceLocalReadSM: public Testcase {
             "\tMeasures bandwidth of a kernel reading from a device buffer local to the GPU.") {}
     virtual ~DeviceLocalReadSM() {}
     void run(unsigned long long size, unsigned long long loopCount);
+};
+
+// Device local TMA read: device_local_read_sm's reads, landed in shared memory.
+class DeviceLocalReadTMA: public Testcase {
+ public:
+    DeviceLocalReadTMA() : Testcase("device_local_read_tma",
+            "\tMeasures bandwidth of a TMA kernel reading from a device buffer local to the GPU.") {}
+    virtual ~DeviceLocalReadTMA() {}
+    void run(unsigned long long size, unsigned long long loopCount);
+    FilterResult filter() override { return Testcase::filterSupportsTMA(); }
 };
 
 // Device local SM write memcpy using a copy kernel

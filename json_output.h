@@ -51,6 +51,8 @@ class JsonOutput : public Output {
 
     void addTestcaseResults(const PeerValueMatrix<double> &matrix, const std::string &description);
 
+    void recordSuiteExecutionTime(double seconds);
+
     void printInfo();
 
     void recordDevices(int deviceCount);

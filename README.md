@@ -57,6 +57,9 @@ Arguments:
   -m, --useMean             Use mean instead of median for results
   -H, --useHugePages        Use huge pages for host allocations
   -F, --format FORMAT       Output format: text, json, or perf [default: text]
+      --force-le-variant    Force Logical Endpoint (Handle) variant for TMA tests
+      --force-raw-pointer   Force raw pointer variant for TMA tests
+      --force-nvml-fabric-info-fallback  Force NVML fabric-info fallback for multinode pre-flight validation
       --pair UUID1 UUID2    Run device-to-device tests only between these two GPUs (by UUID)
 
 Examples:
@@ -92,6 +95,23 @@ memcpy CE GPU(row) <- GPU(column) bandwidth (GB/s)
 ```
 
 Set number of iterations and the buffer size for copies with --testSamples and --bufferSize
+
+## TMA Transfer Variants
+
+TMA tests can address peer memory in one of two ways: through a raw device pointer, or through a Logical Endpoint (LE) handle. The variant is selected automatically and most users do not need to change it.
+
+Blackwell and prior architectures use the raw pointer variant. The LE variant is selected automatically only when every GPU in the system both supports LE buffers and belongs to a newer architecture that requires them. If the driver cannot classify a device, the raw pointer default is kept rather than guessed at. When any single device lacks LE support — for example a Hopper GPU in a mixed system — LE tests are waived and all TMA tests fall back to raw pointers, so the reported matrix stays uniform.
+
+Two options override the automatic choice:
+
+```
+./nvbandwidth --force-le-variant     # always use Logical Endpoint handles
+./nvbandwidth --force-raw-pointer    # always use raw device pointers
+```
+
+The two are mutually exclusive and passing both is an error. Forcing the LE variant on a system where LE is unsupported does not fall back; the affected tests are waived instead.
+
+In the LE variant exactly one side of each copy is a handle. The peer buffer is the LE and the local, executing buffer stays a raw device pointer, so a write copies `pointer -> LE` and a read copies `LE -> pointer`. LE-to-LE copies are not supported. These options affect TMA tests only; CE copies always use raw pointers.
 
 ## Pairwise GPU Testing
 

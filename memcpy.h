@@ -18,6 +18,7 @@
 #ifndef MEMCPY_H_
 #define MEMCPY_H_
 
+#include <algorithm>
 #include <memory>
 #include <unordered_map>
 #include "common.h"
@@ -33,19 +34,20 @@ class MemcpyBuffer;
 
 // Pattern setup / check for localized concurrent paths that bypass MemcpyOperation
 // (runConcurrentLocalizedStreams). Uses the same seeds as MemcpyInitiatorCE and
-// verifies each destination in its owning context.
+// verifies each destination in its owning context; LE buffers with no local
+// getDevicePtr() are skipped on that side.
 void prepareLocalizedConcurrentCeCopy(const MemcpyBuffer& memcpySrc,
                                       const MemcpyBuffer& memcpyDst,
-                                      size_t copySize);
+                                      size_t copySize, bool useHandle);
 void verifyLocalizedConcurrentCeCopy(const MemcpyBuffer& memcpySrc,
                                      const MemcpyBuffer& memcpyDst,
-                                     size_t copySize);
+                                     size_t copySize, bool useHandle);
 
-// Single-buffer memset/memcmp in the buffer's owning context.
+// Single-buffer memset/memcmp; no-op on LE importers (getDevicePtr()==0).
 void memsetLocalizedConcurrentOwnedBuffer(const MemcpyBuffer& buf, size_t size,
-                                          unsigned int seed);
+                                          unsigned int seed, bool useHandle);
 void memcmpLocalizedConcurrentOwnedBuffer(const MemcpyBuffer& buf, size_t size,
-                                          unsigned int seed);
+                                          unsigned int seed, bool useHandle);
 
 class MemcpyBuffer {
  protected:
@@ -92,6 +94,10 @@ class MemcpyBuffer {
     // expected pattern by this value when verifying readback.
     virtual uint32_t getNumBackingMemories() const { return 1; }
 
+    // Host buffers report device index 0, so comparing indices cannot tell them
+    // apart from device 0 on its own.
+    virtual bool isDeviceMemory() const { return true; }
+
     // Peer access: override supportsPeerAccess() in buffer types that support P2P (e.g. DeviceBuffer, LogicalEndpointBuffer)
     virtual bool supportsPeerAccess() const { return false; }
     virtual bool enablePeerAccess(const MemcpyBuffer &peerBuffer) const;
@@ -106,6 +112,7 @@ class HostBuffer : public MemcpyBuffer {
 
     int getBufferIdx() const override;
     CUcontext getPrimaryCtx() const override;
+    bool isDeviceMemory() const override { return false; }
     virtual std::string getBufferString() const override;
 };
 
@@ -265,6 +272,8 @@ class MemcpyDispatchInfo {
     std::vector<size_t> verificationSizes;         // Adjusted sizes for verification
     std::vector<int> originalRanks;
     std::vector<size_t> adjustedCopySizes;
+    // Grid each copy will launch, derived alongside adjustedCopySizes.
+    std::vector<SmGeometry> geometries;
     std::shared_ptr<NodeHelper> nodeHelper;
     unsigned long long loopCount;  // Number of iterations the kernel performs
     MemcpyDispatchInfo(std::vector<const MemcpyBuffer*> srcBuffers, std::vector<const MemcpyBuffer*> dstBuffers, std::vector<CUcontext> contexts, std::vector<int> originalRanks = {});
@@ -329,8 +338,10 @@ class MemcpyInitiator {
     // return actual bytes copied
     // This can vary from copySize due to SM copies truncated the copy to achieve max bandwidth
     virtual size_t memcpyFunc(MemcpyDescriptor &memcpyDescriptor, MemcpyDispatchInfo* info = nullptr) = 0;
-    // Calculate the truncated sizes used by copy kernels
-    virtual size_t getAdjustedCopySize(size_t src_size, size_t dst_size, CUstream stream) = 0;
+    // Grid and truncated size the copy kernels will use. concurrentCopies is how
+    // many copies run at the same time on one device, which the SM copy splits its
+    // grid between.
+    virtual SmGeometry planCopy(size_t src_size, size_t dst_size, CUstream stream, unsigned int concurrentCopies) = 0;
     // Fill buffer with a pattern
     virtual void memsetPattern(MemcpyDispatchInfo &info) const = 0;
     // Compare buffer with a pattern
@@ -347,11 +358,12 @@ class MemcpyInitiator {
 
 class MemcpyInitiatorSM : public MemcpyInitiator {
  protected:
-    unsigned int threadsPerBlock = 512;
+    unsigned int threadsPerBlock = 256;
+    unsigned int blocksPerSm = 1;
  public:
     size_t memcpyFunc(MemcpyDescriptor &memcpyDescriptor, MemcpyDispatchInfo* info = nullptr);
     // Calculate the truncated sizes used by copy kernels
-    size_t getAdjustedCopySize(size_t src_size, size_t dst_size, CUstream stream);
+    SmGeometry planCopy(size_t src_size, size_t dst_size, CUstream stream, unsigned int concurrentCopies);
     // Fill buffer with a pattern
     void memsetPattern(MemcpyDispatchInfo &info) const;
     // Compare buffer with a pattern
@@ -366,7 +378,7 @@ class MemcpyInitiatorCE : public MemcpyInitiator  {
  public:
     size_t memcpyFunc(MemcpyDescriptor &memcpyDescriptor, MemcpyDispatchInfo* info = nullptr);
     // Calculate the truncated sizes used by copy kernels
-    size_t getAdjustedCopySize(size_t src_size, size_t dst_size, CUstream stream);
+    SmGeometry planCopy(size_t src_size, size_t dst_size, CUstream stream, unsigned int concurrentCopies);
     // Fill buffer with a pattern
     void memsetPattern(MemcpyDispatchInfo &info) const;
     // Compare buffer with a pattern
@@ -380,7 +392,7 @@ class MemcpyInitiatorCE : public MemcpyInitiator  {
 class MemcpyInitiatorMultimemWrite : public MemcpyInitiator {
  public:
     size_t memcpyFunc(MemcpyDescriptor &memcpyDescriptor, MemcpyDispatchInfo* info = nullptr);
-    size_t getAdjustedCopySize(size_t src_size, size_t dst_size, CUstream stream);
+    SmGeometry planCopy(size_t src_size, size_t dst_size, CUstream stream, unsigned int concurrentCopies);
     void memsetPattern(MemcpyDispatchInfo &info) const;
     void memcmpPattern(MemcpyDispatchInfo &info) const;
     unsigned long long getAdjustedBandwidth(unsigned long long bandwidth);
@@ -392,7 +404,7 @@ class MemcpyInitiatorMultimemWrite : public MemcpyInitiator {
 class MemcpyInitiatorMultimemReadV4F32 : public MemcpyInitiator {
  public:
     size_t memcpyFunc(MemcpyDescriptor &desc, MemcpyDispatchInfo* info = nullptr) override;
-    size_t getAdjustedCopySize(size_t srcSize, size_t dstSize, CUstream stream) override;
+    SmGeometry planCopy(size_t srcSize, size_t dstSize, CUstream stream, unsigned int concurrentCopies) override;
     void memsetPattern(MemcpyDispatchInfo &info) const override;
     void memcmpPattern(MemcpyDispatchInfo &info) const override;
     unsigned long long getAdjustedBandwidth(unsigned long long bandwidth) override;
@@ -416,7 +428,7 @@ class MemcpyInitiatorTMA : public MemcpyInitiator {
  public:
     MemcpyInitiatorTMA() = default;
     size_t memcpyFunc(MemcpyDescriptor &memcpyDescriptor, MemcpyDispatchInfo* info = nullptr);
-    size_t getAdjustedCopySize(size_t src_size, size_t dst_size, CUstream stream);
+    SmGeometry planCopy(size_t src_size, size_t dst_size, CUstream stream, unsigned int concurrentCopies);
     void memsetPattern(MemcpyDispatchInfo &info) const;
     void memcmpPattern(MemcpyDispatchInfo &info) const;
     unsigned long long getAdjustedBandwidth(unsigned long long bandwidth);
@@ -427,31 +439,55 @@ class MemcpyInitiatorSMReadOnly : public MemcpyInitiatorSM {
  public:
     size_t memcpyFunc(MemcpyDescriptor &memcpyDescriptor, MemcpyDispatchInfo* info = nullptr);
     // Calculate the truncated sizes used by copy kernels (read-only: only src buffer is accessed)
-    size_t getAdjustedCopySize(size_t src_size, size_t dst_size, CUstream stream);
+    SmGeometry planCopy(size_t src_size, size_t dst_size, CUstream stream, unsigned int concurrentCopies);
     // Fill buffer with a pattern
     void memsetPattern(MemcpyDispatchInfo &info) const;
     // Compare buffer with a pattern - verifies samples
     void memcmpPattern(MemcpyDispatchInfo &info) const;
 };
 
-class MemcpyInitiatorSMWriteOnly : public MemcpyInitiatorSM {
+// Same measurement as MemcpyInitiatorSMReadOnly with cp.async.bulk in place of
+// register loads.
+class MemcpyInitiatorTMAReadOnly : public MemcpyInitiatorSMReadOnly {
  public:
     size_t memcpyFunc(MemcpyDescriptor &memcpyDescriptor, MemcpyDispatchInfo* info = nullptr);
+    SmGeometry planCopy(size_t src_size, size_t dst_size, CUstream stream, unsigned int concurrentCopies);
+};
+
+// Writes need far more blocks than the one per SM the other initiators launch:
+// blocksPerSm is a minimum the grid never drops below, so every thread keeps a
+// run long enough to reach DRAM at full rate.
+class MemcpyInitiatorSMWriteOnly : public MemcpyInitiatorSM {
+ public:
+    MemcpyInitiatorSMWriteOnly() {
+        threadsPerBlock = 512;
+        blocksPerSm = 128;
+    }
+    size_t memcpyFunc(MemcpyDescriptor &memcpyDescriptor, MemcpyDispatchInfo* info = nullptr);
     // Calculate the truncated sizes used by copy kernels (write-only: only dst buffer is accessed)
-    size_t getAdjustedCopySize(size_t src_size, size_t dst_size, CUstream stream);
+    SmGeometry planCopy(size_t src_size, size_t dst_size, CUstream stream, unsigned int concurrentCopies);
     // Fill buffer with a pattern
     void memsetPattern(MemcpyDispatchInfo &info) const;
     // Compare buffer with a pattern
     void memcmpPattern(MemcpyDispatchInfo &info) const;
 };
 
-// SM-based memcpy initiator optimized for OneToAll patterns.
-// Uses 32 threads per block instead of the default 512 to improve
-// performance characteristics for one-to-all GPU communication patterns.
+// SM-based memcpy initiator for OneToAll patterns. Every copy runs on one device
+// and one grid issues them all, so every peer starts copying at the same time.
 class MemcpyInitiatorSMOneToAll : public MemcpyInitiatorSM {
  public:
     MemcpyInitiatorSMOneToAll() { threadsPerBlock = 32; }
     size_t memcpyFunc(MemcpyDescriptor &memcpyDescriptor, MemcpyDispatchInfo* info = nullptr);
+    void prepareResources(MemcpyDispatchInfo &info) override;
+    void releaseResources(MemcpyDispatchInfo &info) override;
+
+ private:
+    bool canFuse(const MemcpyDispatchInfo* info) const;
+    // Marks the end of the fused copy for the streams that do not issue it.
+    CUevent fusedDone_ = nullptr;
+    // Empty when the batch runs a launch per pair.
+    std::vector<CUdeviceptr> fusedDsts_, fusedSrcs_;
+    std::vector<size_t> fusedSizes_;
 };
 
 // Abstraction of a memory Operation.
@@ -488,6 +524,11 @@ class MemcpyOperation : public MemoryOperation {
     // Negative means no measurement has been recorded yet.
     double worstCoeffOfVariation_ = -1.0;
     void recordCoefficientOfVariation(double cv);
+
+    // The warmup and the measured passes differ only in the bytes they move
+    // and the passes they run.
+    MemcpyDescriptor describeCopy(const MemcpyDispatchInfo &info, int i, size_t copySize,
+                                  unsigned long long passes) const;
 
  protected:
     size_t *procMask;

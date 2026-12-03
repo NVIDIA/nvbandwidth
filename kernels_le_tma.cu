@@ -52,6 +52,9 @@ constexpr size_t LE_CHUNK_SIZE = 16384;  // 16KB per transfer chunk; legacy, sti
 constexpr size_t LE_WRITE_CHUNK_SIZE = 28672;  // 28KB per warp for try_put
 constexpr size_t LE_READ_CHUNK_SIZE  = 28672;  // 28KB per warp for try_get
 static_assert(LE_CHUNK_SIZE % LE_TMA_ALIGNMENT_BYTES == 0 && LE_WRITE_CHUNK_SIZE % LE_TMA_ALIGNMENT_BYTES == 0 && LE_READ_CHUNK_SIZE % LE_TMA_ALIGNMENT_BYTES == 0, "Chunk sizes must be TMA-aligned");
+// Portable pullred launch config measured by CHUNK×blocks-per-SM shmoos on B200 and Rubin:
+//   CHUNK=8192 B  →  smem/block = 66 048 B
+//   blkPerSm=8    →  enough request concurrency to saturate both architectures
 constexpr int    LE_PULLRED_OPT_CHUNK = 8192;
 constexpr size_t LE_PULLRED_OPT_SMEM  =
     ((size_t)4 * 2 * LE_PULLRED_OPT_CHUNK   // 4 warps × 2 slots × CHUNK
@@ -699,6 +702,15 @@ __global__ void ublkcpGSCountedDeviceToDeviceConsumerKernel(char *mailbox_gmem, 
 // Stubs for non-sm_100 architectures in a multi-arch build (e.g. sm_90+sm_100).
 // DeviceToDeviceLatency::filter() gates the UBLKCP path to sm_100+, so
 // these are never launched; they exist only to satisfy the fatbin symbol table.
+__global__ void leFabricReadKernel(uint32_t src_le, char *dst_gmem, size_t num_bytes, unsigned long long loop_count) {}
+__global__ void leFabricWriteKernel(char *src_gmem, uint32_t dst_le, size_t num_bytes, unsigned long long loop_count) {}
+__global__ void leFabricWriteMulticastKernel(char *src_gmem, uint32_t dst_le, size_t num_bytes, unsigned long long loop_count) {}
+__global__ void leFabricMemsetKernel(uint32_t dst_le, unsigned int value, size_t num_bytes) {}
+__global__ void leFabricReduceMulticastKernel(uint32_t src_le, char *dst_gmem, size_t num_bytes, unsigned long long loop_count) {}
+__global__ void multimemWriteKernel(char *src_gmem, char *dst_multicast_va, size_t num_bytes, unsigned long long loop_count) {}
+__global__ void leFabricDeviceToDeviceProducerUnicastKernel(char *src_gmem, uint32_t dst_le, uint64_t ack_ptr, unsigned long long num_iterations) {}
+__global__ void leFabricDeviceToDeviceProducerUnicastCountedKernel(char *src_gmem, uint32_t dst_le, uint64_t ack_ptr, unsigned long long num_iterations) {}
+__global__ void leFabricDeviceToDeviceConsumerMultimemKernel(char *consumer_buf, uint32_t sequence_offset, uint64_t ack_ptr, unsigned long long num_iterations) {}
 __global__ void ublkcpGSDeviceToDeviceProducerKernel(char *src_gmem, char *mailbox_gmem, uint64_t ack_ptr, unsigned long long num_iterations) {}
 __global__ void ublkcpGSDeviceToDeviceConsumerKernel(char *mailbox_gmem, uint64_t ack_ptr, unsigned long long num_iterations) {}
 __global__ void ublkcpGSCountedDeviceToDeviceProducerKernel(char *src_gmem, char *mailbox_gmem, uint64_t sequence_ptr, uint64_t ack_ptr, unsigned long long num_iterations) {}
@@ -1025,3 +1037,21 @@ void leLaunchMemsetKernel(
                      args, FABRIC_SMEM_SIZE, stream));
 }
 
+// Called by preloadKernels(), with the device primary context already bound.
+void preloadLeKernels() {
+    cudaFuncAttributes unused;
+    cudaFuncGetAttributes(&unused, leFabricReadKernel);
+    cudaFuncGetAttributes(&unused, leFabricWriteKernel);
+    cudaFuncGetAttributes(&unused, leFabricWriteMulticastKernel);
+    cudaFuncGetAttributes(&unused, leFabricMemsetKernel);
+    cudaFuncGetAttributes(&unused, leFabricReduceMulticastKernel);
+    cudaFuncGetAttributes(&unused, multimemWriteKernel);
+    cudaFuncGetAttributes(&unused, leFabricDeviceToDeviceProducerUnicastKernel);
+    cudaFuncGetAttributes(&unused, leFabricDeviceToDeviceProducerUnicastCountedKernel);
+    cudaFuncGetAttributes(&unused, leFabricDeviceToDeviceConsumerMultimemKernel);
+    cudaFuncGetAttributes(&unused, ublkcpGSDeviceToDeviceProducerKernel);
+    cudaFuncGetAttributes(&unused, ublkcpGSDeviceToDeviceConsumerKernel);
+    cudaFuncGetAttributes(&unused, ublkcpGSCountedDeviceToDeviceProducerKernel);
+    cudaFuncGetAttributes(&unused, ublkcpGSCountedDeviceToDeviceConsumerKernel);
+    preloadMultimemKernels();
+}

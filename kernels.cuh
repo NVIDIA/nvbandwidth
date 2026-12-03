@@ -19,6 +19,7 @@
 #define KERNELS_CUH_
 
 #include <cuda.h>
+#include <vector_types.h>
 #include "common.h"
 #include "inline_common.h"
 
@@ -28,14 +29,40 @@ const unsigned long long DEFAULT_SPIN_KERNEL_TIMEOUT_MS = 10000ULL;   // 10 seco
 // is the provisioned SM partition; for ordinary streams it is the full device.
 int smCountForStream(CUstream stream);
 
+// Grid the SM read or copy kernel launches, and the copy size it covers. The
+// launcher takes this from the descriptor, so it is derived once per copy.
+SmGeometry smReadPlan(size_t copySize, int numSm, unsigned int threadsPerBlock);
+SmGeometry smCopyPlan(size_t copySize, int numSm, unsigned int threadsPerBlock,
+                      unsigned int concurrentCopies);
+
+// A copy set larger than this falls back to one launch per pair. FusedCopyPtrs
+// travels as a kernel parameter, so 128 pairs costs 2 KiB on every launch.
+constexpr unsigned int kMaxFusedPairs = 128;
+
+struct FusedCopyPtrs {
+    uint4 *dst[kMaxFusedPairs];
+    uint4 *src[kMaxFusedPairs];
+};
+
 size_t copyKernel(MemcpyDescriptor &desc);
+// Copies every src/dst pair from one grid, so no pair waits for another to
+// release the SMs.
+size_t copyKernelFused(MemcpyDescriptor &desc, const std::vector<CUdeviceptr> &dsts,
+                       const std::vector<CUdeviceptr> &srcs);
 size_t copyKernelSplitWarp(MemcpyDescriptor &desc);
 size_t copyKernelTMA(MemcpyDescriptor &desc);
 size_t readOnlyKernel(MemcpyDescriptor &desc, CUdeviceptr* d_crc_out = nullptr);
+size_t readOnlyKernelTMA(MemcpyDescriptor &desc, CUdeviceptr* d_crc_out = nullptr);
 size_t writeOnlyKernel(MemcpyDescriptor &desc);
+// Block count for the write-only kernel. The launcher, the copy-size adjustment
+// and the pattern verifier must all derive the same thread grid, so they share
+// this. Idempotent in copySize: re-deriving from an already-truncated size
+// yields the same count.
+unsigned int writeOnlyBlockCount(size_t copySize, int numSm, unsigned int threadsPerBlock,
+                                 unsigned int blocksPerSm);
 CUresult verifyWriteOnlyKernel(CUstream stream, CUdeviceptr dstBuffer, size_t numElements,
-                                unsigned int numThreadPerBlock, unsigned int expectedIteration,
-                                CUdeviceptr d_errorCount);
+                                unsigned int numThreadPerBlock, unsigned int blocksPerSm,
+                                unsigned int expectedIteration, CUdeviceptr d_errorCount);
 
 size_t multicastCopy(CUdeviceptr dstBuffer, CUdeviceptr srcBuffer, size_t size, CUstream stream, unsigned long long loopCount);
 CUresult spinKernel(volatile int *latch, CUstream stream, unsigned long long timeoutMs = DEFAULT_SPIN_KERNEL_TIMEOUT_MS);

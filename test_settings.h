@@ -35,6 +35,18 @@ constexpr std::uint64_t kMultinodeBidirCeBufferSizeMiB = 4096;
 // Buffer size for the raw CE device-local copy.
 constexpr std::uint64_t kDeviceLocalCopyCeBufferSizeMiB = 4096;
 
+// Buffer size for the device-local TMA read: at the default it reports roughly twice
+// the achievable bandwidth, served out of L2 rather than DRAM.
+constexpr std::uint64_t kDeviceLocalReadTmaBufferSizeMiB = 4096;
+
+// Buffer size for the device-local SM read: the grid is sized from the buffer, so at
+// the default the launch is under-filled and a fifth of the reads come out of L2.
+constexpr std::uint64_t kDeviceLocalReadSmBufferSizeMiB = 4096;
+
+// Buffer size for the device-local SM write: at the default part of the buffer
+// stays in L2, so some of the counted bytes never reach DRAM.
+constexpr std::uint64_t kDeviceLocalWriteSmBufferSizeMiB = 4096;
+
 // Testcase keys needing a buffer size other than --bufferSize. Keep in sync with
 // MultinodeDeviceToDeviceBidirTransfer::generateKey() and
 // DeviceLocalCopyTransfer::generateKey().
@@ -43,6 +55,11 @@ constexpr char kMultinodeBidirReadCe[] =
 constexpr char kMultinodeBidirWriteCe[] =
     "multinode_device_to_device_bidirectional_memcpy_write_ce";
 constexpr char kDeviceLocalCopyCe[] = "device_local_copy";
+constexpr char kDeviceLocalCopyTma[] = "device_local_copy_tma";
+constexpr char kDeviceLocalCopySm[] = "device_local_copy_sm";
+constexpr char kDeviceLocalReadTma[] = "device_local_read_tma";
+constexpr char kDeviceLocalReadSm[] = "device_local_read_sm";
+constexpr char kDeviceLocalWriteSm[] = "device_local_write_sm";
 
 // Minimum number of run-to-run samples (averageLoopCount) required before the
 // COEFFICIENT_OF_VARIATION stability metric is emitted/gated. With fewer
@@ -69,8 +86,10 @@ struct TestSettings {
     bool disableAffinity = false;
     bool disablePerformanceCache = false;  // Cache enabled by default
     // Set by --force-le-variant / --force-raw-pointer, and auto-selected to LE on
-    // future architectures. Only the TMA initiator honours BufferType::LE.
+    // all-Rubin systems. bufferTypeUserOverride distinguishes the two so tests
+    // that must not follow the architecture default can require an explicit ask.
     BufferType bufferType = BufferType::Pointer;
+    bool bufferTypeUserOverride = false;
     bool useMean = false;
     bool useHugePages = false;
     bool disableNvlinkSMScheduling = false;
@@ -98,8 +117,18 @@ struct TestSettings {
         if (testKey == kMultinodeBidirReadCe || testKey == kMultinodeBidirWriteCe) {
             return std::max(bufferSizeMiB, kMultinodeBidirCeBufferSizeMiB);
         }
-        if (testKey == kDeviceLocalCopyCe) {
+        if (testKey == kDeviceLocalCopyCe || testKey == kDeviceLocalCopyTma ||
+            testKey == kDeviceLocalCopySm) {
             return std::max(bufferSizeMiB, kDeviceLocalCopyCeBufferSizeMiB);
+        }
+        if (testKey == kDeviceLocalReadTma) {
+            return std::max(bufferSizeMiB, kDeviceLocalReadTmaBufferSizeMiB);
+        }
+        if (testKey == kDeviceLocalWriteSm) {
+            return std::max(bufferSizeMiB, kDeviceLocalWriteSmBufferSizeMiB);
+        }
+        if (testKey == kDeviceLocalReadSm) {
+            return std::max(bufferSizeMiB, kDeviceLocalReadSmBufferSizeMiB);
         }
         return bufferSizeMiB;
     }

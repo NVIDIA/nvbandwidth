@@ -71,16 +71,40 @@ static void warnLeSkip(const std::string &testKey, int srcDeviceId, int peerDevi
 // Multinode uGPU localization helpers
 // ============================================================================
 
-// N localized remote buffers on remoteRank (one per memory node).
-static void allocateMultinodeLocalizedRemoteBuffers(
-        unsigned long long size, int remoteRank, int memNodeCount,
+// N remote buffers on remoteRank (one per memory node). False if Handle LE readiness fails.
+static bool allocateMultinodeLocalizedRemoteBuffers(
+        const std::string& testKey, unsigned long long size, int remoteRank,
+        bool useHandle, int memNodeCount, const std::pair<int, int>& testPair,
         std::vector<std::unique_ptr<MemcpyBuffer>>& remoteBufs) {
     remoteBufs.clear();
     remoteBufs.reserve(memNodeCount);
+    bool allReady = true;
     for (int n = 0; n < memNodeCount; n++) {
-        remoteBufs.push_back(std::make_unique<MultinodeLocalizedDeviceBufferUnicast>(
-            size, remoteRank, static_cast<unsigned int>(n)));
+        if (useHandle) {
+#ifdef NVBW_HAVE_LE_API
+            auto le = std::make_unique<MultinodeLEBufferUnicast>(
+                size, remoteRank, /*memoryNodeId=*/n);
+            allReady = allReady && le->isCreationSuccess();
+            remoteBufs.push_back(std::move(le));
+#else
+            ASSERT(false && "LE localized path requires NVBW_HAVE_LE_API");
+            return false;
+#endif
+        } else {
+            remoteBufs.push_back(std::make_unique<MultinodeLocalizedDeviceBufferUnicast>(
+                size, remoteRank, static_cast<unsigned int>(n)));
+        }
     }
+#ifdef NVBW_HAVE_LE_API
+    if (useHandle && !allRanksLeReady(allReady)) {
+        warnLeSkip(testKey, testPair.first, testPair.second);
+        remoteBufs.clear();
+        return false;
+    }
+#else
+    (void)allReady;
+#endif
+    return true;
 }
 
 // Executing-rank concurrent localized CE. Local prepare/verify only; remote seed/check on owner.
@@ -88,7 +112,7 @@ static double runLocalizedConcurrentOnRank(
         const DeviceToDeviceAccessStrategy& accessStrategy,
         const std::vector<std::unique_ptr<MemcpyBuffer>>& remoteBufs,
         unsigned long long size, unsigned long long loopCount,
-        const char* verboseTag) {
+        const char* verboseTag, bool useHandle, int peerRank) {
     const int localityDomains = static_cast<int>(remoteBufs.size());
     if (localityDomains == 0) return 0.0;
 
@@ -101,20 +125,40 @@ static double runLocalizedConcurrentOnRank(
         localBufs.push_back(std::make_unique<LocalizedDeviceBuffer>(
             size, localDevice, static_cast<unsigned int>(i)));
 
-    CU_ASSERT(cuCtxSetCurrent(localBufs[0]->getPrimaryCtx()));
+    CUcontext execCtx = localBufs[0]->getPrimaryCtx();
+    CU_ASSERT(cuCtxSetCurrent(execCtx));
 
+#ifdef NVBW_HAVE_LE_API
+    if (useHandle) {
+        if (!enableLeExecutingDeviceAccess(execCtx, localDevice, peerRank)) {
+            CU_ASSERT(cuCtxSetCurrent(callerCtx));
+            return 0.0;
+        }
+    } else {
+        (void)peerRank;
+    }
+#else
+    (void)peerRank;
+#endif
+
+    MemcpyInitiatorCE ceInitiator;
     auto submitOn = [&](int i, CUstream stream) {
         auto [memcpySrc, memcpyDst] =
             accessStrategy.getOrderedBuffers(*localBufs[i], *remoteBufs[i]);
-        submitLocalizedCeCopy(*memcpySrc, *memcpyDst, size, stream);
+        submitLocalizedCeCopy(ceInitiator, useHandle, *memcpySrc, *memcpyDst, size, stream);
     };
 
     if (!gSettings.skipVerification) {
         const bool isWrite =
             (accessStrategy.getContextPreference() == PREFER_SRC_CONTEXT);
         for (int i = 0; i < localityDomains; i++) {
-            memsetLocalizedConcurrentOwnedBuffer(*localBufs[i], size,
-                                                 isWrite ? 0xBAADF00D : 0xCAFEBABE);
+            if (isWrite) {
+                memsetLocalizedConcurrentOwnedBuffer(*localBufs[i], size, 0xBAADF00D,
+                                                     /*useHandle=*/false);
+            } else {
+                memsetLocalizedConcurrentOwnedBuffer(*localBufs[i], size, 0xCAFEBABE,
+                                                     /*useHandle=*/false);
+            }
         }
     }
 
@@ -128,7 +172,8 @@ static double runLocalizedConcurrentOnRank(
             (accessStrategy.getContextPreference() == PREFER_SRC_CONTEXT);
         if (!isWrite) {
             for (int i = 0; i < localityDomains; i++) {
-                memcmpLocalizedConcurrentOwnedBuffer(*localBufs[i], size, 0xBAADF00D);
+                memcmpLocalizedConcurrentOwnedBuffer(*localBufs[i], size, 0xBAADF00D,
+                                                     /*useHandle=*/false);
             }
         }
     }
@@ -140,26 +185,26 @@ static double runLocalizedConcurrentOnRank(
 static void prepareRemoteLocalizedBuffers(
         const DeviceToDeviceAccessStrategy& accessStrategy,
         const std::vector<std::unique_ptr<MemcpyBuffer>>& remoteBufs,
-        unsigned long long size) {
+        unsigned long long size, bool useHandle) {
     if (gSettings.skipVerification || remoteBufs.empty()) return;
     const bool isWrite =
         (accessStrategy.getContextPreference() == PREFER_SRC_CONTEXT);
     const unsigned int seed = isWrite ? 0xCAFEBABE : 0xBAADF00D;
     for (const auto& buf : remoteBufs) {
-        memsetLocalizedConcurrentOwnedBuffer(*buf, size, seed);
+        memsetLocalizedConcurrentOwnedBuffer(*buf, size, seed, useHandle);
     }
 }
 
 static void verifyRemoteLocalizedBuffers(
         const DeviceToDeviceAccessStrategy& accessStrategy,
         const std::vector<std::unique_ptr<MemcpyBuffer>>& remoteBufs,
-        unsigned long long size) {
+        unsigned long long size, bool useHandle) {
     if (gSettings.skipVerification || remoteBufs.empty()) return;
     const bool isWrite =
         (accessStrategy.getContextPreference() == PREFER_SRC_CONTEXT);
     if (!isWrite) return;
     for (const auto& buf : remoteBufs) {
-        memcmpLocalizedConcurrentOwnedBuffer(*buf, size, 0xBAADF00D);
+        memcmpLocalizedConcurrentOwnedBuffer(*buf, size, 0xBAADF00D, useHandle);
     }
 }
 
@@ -168,26 +213,28 @@ static double runConcurrentLocalizedMultinode(
         int executingRank, int peerRank,
         const DeviceToDeviceAccessStrategy& accessStrategy,
         const std::vector<std::unique_ptr<MemcpyBuffer>>& remoteBufs,
-        unsigned long long size, unsigned long long loopCount) {
+        unsigned long long size, unsigned long long loopCount,
+        bool useHandle) {
     double result = 0.0;
 
     if (worldRank == peerRank) {
-        prepareRemoteLocalizedBuffers(accessStrategy, remoteBufs, size);
+        prepareRemoteLocalizedBuffers(accessStrategy, remoteBufs, size, useHandle);
     }
     MPI_Barrier(MPI_COMM_WORLD);
 
     if (worldRank == executingRank && !remoteBufs.empty()) {
         if (gSettings.verbose)
             VERBOSE << "[multinode_localized_concurrent src=" << executingRank
-                    << " raw]\n";
+                    << (useHandle ? " Handle/LE" : " raw") << "]\n";
         result = runLocalizedConcurrentOnRank(accessStrategy, remoteBufs, size, loopCount,
-                                              "multinode_localized_concurrent");
+                                              "multinode_localized_concurrent", useHandle,
+                                              peerRank);
     }
 
     MPI_Barrier(MPI_COMM_WORLD);
 
     if (worldRank == peerRank) {
-        verifyRemoteLocalizedBuffers(accessStrategy, remoteBufs, size);
+        verifyRemoteLocalizedBuffers(accessStrategy, remoteBufs, size, useHandle);
     }
     MPI_Barrier(MPI_COMM_WORLD);
 
@@ -200,17 +247,18 @@ static std::vector<double> runConcurrentLocalizedBidirMultinode(
         const DeviceToDeviceAccessStrategy& accessStrategy,
         const std::vector<std::unique_ptr<MemcpyBuffer>>& srcRemoteBufs,
         const std::vector<std::unique_ptr<MemcpyBuffer>>& peerRemoteBufs,
-        unsigned long long size, unsigned long long loopCount) {
+        unsigned long long size, unsigned long long loopCount,
+        bool useHandle) {
     double localResult = 0.0;
     const bool executing =
         (worldRank == srcRank || worldRank == peerRank) &&
         !srcRemoteBufs.empty() && !peerRemoteBufs.empty();
 
     if (worldRank == srcRank) {
-        prepareRemoteLocalizedBuffers(accessStrategy, srcRemoteBufs, size);
+        prepareRemoteLocalizedBuffers(accessStrategy, srcRemoteBufs, size, useHandle);
     }
     if (worldRank == peerRank) {
-        prepareRemoteLocalizedBuffers(accessStrategy, peerRemoteBufs, size);
+        prepareRemoteLocalizedBuffers(accessStrategy, peerRemoteBufs, size, useHandle);
     }
 
     MPI_Barrier(MPI_COMM_WORLD);
@@ -218,17 +266,20 @@ static std::vector<double> runConcurrentLocalizedBidirMultinode(
         const auto& remoteBufs = (worldRank == srcRank) ? peerRemoteBufs : srcRemoteBufs;
         if (gSettings.verbose)
             VERBOSE << "[multinode_localized_concurrent_bidir rank=" << worldRank
-                    << " src=" << srcRank << " peer=" << peerRank << " raw]\n";
+                    << " src=" << srcRank << " peer=" << peerRank
+                    << (useHandle ? " Handle/LE" : " raw") << "]\n";
+        const int remoteOwnerRank = (worldRank == srcRank) ? peerRank : srcRank;
         localResult = runLocalizedConcurrentOnRank(accessStrategy, remoteBufs, size, loopCount,
-                                                   "multinode_localized_concurrent_bidir");
+                                                   "multinode_localized_concurrent_bidir",
+                                                   useHandle, remoteOwnerRank);
     }
     MPI_Barrier(MPI_COMM_WORLD);
 
     if (worldRank == srcRank) {
-        verifyRemoteLocalizedBuffers(accessStrategy, srcRemoteBufs, size);
+        verifyRemoteLocalizedBuffers(accessStrategy, srcRemoteBufs, size, useHandle);
     }
     if (worldRank == peerRank) {
-        verifyRemoteLocalizedBuffers(accessStrategy, peerRemoteBufs, size);
+        verifyRemoteLocalizedBuffers(accessStrategy, peerRemoteBufs, size, useHandle);
     }
     MPI_Barrier(MPI_COMM_WORLD);
 
@@ -285,7 +336,7 @@ FilterResult MultinodeDeviceToDeviceTransfer::filter() {
         if (!tma) return tma;
     }
     if (multinodeInitiatorUsesHandleBuffers(initiator_))
-        return filterSupportsHandleCopy();
+        return filterSupportsHandleCopy(initiator_);
     return FilterResult::pass();
 }
 
@@ -322,11 +373,16 @@ void MultinodeDeviceToDeviceTransfer::run(unsigned long long size, unsigned long
 #ifdef NVBW_HAVE_UGPU_MEMORY_NODE_SPLIT
         if (localizedDomains > 0) {
             std::vector<std::unique_ptr<MemcpyBuffer>> remoteBufs;
-            allocateMultinodeLocalizedRemoteBuffers(size, peerDeviceId,
-                                                    localizedDomains, remoteBufs);
-            bandwidthValues.value(srcDeviceId, peerDeviceId) = runConcurrentLocalizedMultinode(
-                srcDeviceId, peerDeviceId, *localizedStrategy, remoteBufs,
-                size, loopCount);
+            // Allocation failure reports 0 rather than falling back: the fallback is
+            // not a collective, so only some ranks would take it.
+            if (allocateMultinodeLocalizedRemoteBuffers(testKey(), size, peerDeviceId, useHandle,
+                                                        localizedDomains, pair, remoteBufs)) {
+                bandwidthValues.value(srcDeviceId, peerDeviceId) = runConcurrentLocalizedMultinode(
+                    srcDeviceId, peerDeviceId, *localizedStrategy, remoteBufs,
+                    size, loopCount, useHandle);
+            } else {
+                bandwidthValues.value(srcDeviceId, peerDeviceId) = 0.0;
+            }
             continue;
         }
 #endif
@@ -334,7 +390,7 @@ void MultinodeDeviceToDeviceTransfer::run(unsigned long long size, unsigned long
         if (useHandle) {
 #ifdef NVBW_HAVE_LE_API
             if (accessType_ == AccessType::Read) {
-                // Use LE for source (fabric try_get), raw device buffer for destination
+                // Use LE for source (fabric try_get / cuFabricCpyBatchAsync), raw device buffer for destination
                 MultinodeLEBufferUnicast peerLE(size, peerDeviceId);
                 MultinodeDeviceBufferUnicast srcNode(size, srcDeviceId);
                 if (!allRanksLeReady(peerLE.isCreationSuccess())) {
@@ -396,7 +452,7 @@ std::string MultinodeDeviceToDeviceTransfer::generateDesc(CopyInitiator initiato
     std::string result = "\tMeasures bandwidth of ";
     switch (initiator) {
         case CopyInitiator::CE:
-            result += "CE copies (cuMemcpyAsync)";
+            result += "CE copies (cuMemcpyAsync, or cuFabricCpyBatchAsync for Handle/LE)";
             break;
         case CopyInitiator::SM:  result += "SM copy kernel"; break;
         case CopyInitiator::TMA: result += "Tensor Memory Accelerator"; break;
@@ -407,7 +463,7 @@ std::string MultinodeDeviceToDeviceTransfer::generateDesc(CopyInitiator initiato
     } else {
         result += "Write tests launch a copy from the target device to the peer using the target's context.";
     }
-    if (initiator == CopyInitiator::TMA) {
+    if (initiator == CopyInitiator::CE || initiator == CopyInitiator::TMA) {
         result += std::string("\n\t") + handlePeerBufferConventionNote();
     }
     return result;
@@ -441,7 +497,7 @@ FilterResult MultinodeDeviceToDeviceBidirTransfer::filter() {
         if (!tma) return tma;
     }
     if (multinodeInitiatorUsesHandleBuffers(initiator_))
-        return filterSupportsHandleCopy();
+        return filterSupportsHandleCopy(initiator_);
     return FilterResult::pass();
 }
 
@@ -480,14 +536,21 @@ void MultinodeDeviceToDeviceBidirTransfer::run(unsigned long long size, unsigned
         [&](int srcDeviceId, int peerDeviceId) -> std::vector<double> {
 #ifdef NVBW_HAVE_UGPU_MEMORY_NODE_SPLIT
             if (localizedDomains > 0) {
+                const std::pair<int, int> pair{srcDeviceId, peerDeviceId};
                 std::vector<std::unique_ptr<MemcpyBuffer>> srcRemoteBufs, peerRemoteBufs;
-                allocateMultinodeLocalizedRemoteBuffers(size, srcDeviceId,
-                                                        localizedDomains, srcRemoteBufs);
-                allocateMultinodeLocalizedRemoteBuffers(size, peerDeviceId,
-                                                        localizedDomains, peerRemoteBufs);
+                // Reports 0 rather than falling back, so no rank diverges onto a
+                // non-collective path while the others run collectives.
+                if (!allocateMultinodeLocalizedRemoteBuffers(testKey(), size, srcDeviceId,
+                                                             useHandle, localizedDomains,
+                                                             pair, srcRemoteBufs) ||
+                    !allocateMultinodeLocalizedRemoteBuffers(testKey(), size, peerDeviceId,
+                                                             useHandle, localizedDomains,
+                                                             pair, peerRemoteBufs)) {
+                    return {0.0, 0.0};
+                }
                 return runConcurrentLocalizedBidirMultinode(
                     srcDeviceId, peerDeviceId, *localizedStrategy, srcRemoteBufs,
-                    peerRemoteBufs, size, loopCount);
+                    peerRemoteBufs, size, loopCount, useHandle);
             }
 #endif
 
@@ -550,7 +613,7 @@ std::string MultinodeDeviceToDeviceBidirTransfer::generateKey(CopyInitiator init
 std::string MultinodeDeviceToDeviceBidirTransfer::generateDesc(CopyInitiator initiator, AccessType accessType) {
     std::string result;
     if (initiator == CopyInitiator::CE) {
-        result = "\tMeasures bandwidth of CE copies (cuMemcpyAsync)\n"
+        result = "\tMeasures bandwidth of CE copies (cuMemcpyAsync, or cuFabricCpyBatchAsync for Handle/LE)\n"
                  "\tbetween each pair of accessible peers.\n"
                  "\tA copy in the opposite direction of the measured copy is run simultaneously but not measured.\n\t";
     } else if (initiator == CopyInitiator::SM) {

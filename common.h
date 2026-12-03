@@ -379,6 +379,19 @@ inline bool hugePagesEnabled() {
     return false;
 }
 
+// Grid an SM copy or read launches, and the copy size that grid covers. Derived
+// once per copy, so the launcher and the size the dispatch reports come from the
+// same arithmetic. The write path sizes its own grid and carries the size alone.
+struct SmGeometry {
+    size_t adjustedSize = 0;
+    unsigned int numBlocks = 0;
+    unsigned int threadsPerBlock = 0;
+    size_t chunkSizeInElement = 0;
+
+    SmGeometry() = default;
+    SmGeometry(size_t adjustedSize) : adjustedSize(adjustedSize) {}
+};
+
 // Describe attributes of a single memcpy operation
 class MemcpyDescriptor {
  public:
@@ -389,6 +402,14 @@ class MemcpyDescriptor {
     unsigned long long loopCount;
     bool useNvlinkUtilScheduling = false;
     unsigned int threadsPerBlock = 512;
+    unsigned int blocksPerSm = 1;
+    // Grid the SM copy or read launches. Filled by the dispatch from planCopy;
+    // numBlocks is 0 for initiators that launch no SM grid.
+    SmGeometry geometry;
+    // Index of this copy among the ones the dispatch issues together.
+    int pairIndex = 0;
+    // Filled by the dispatch; false for descriptors built directly.
+    bool srcSharesDeviceWithDst = false;
     uint32_t srcLeId = ~0u;  // LE ID of the src buffer, or ~0u if not an LE (matches MemcpyBuffer::LE_ID_NONE)
     uint32_t dstLeId = ~0u;  // LE ID of the dst buffer, or ~0u if not an LE
 

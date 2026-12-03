@@ -60,6 +60,10 @@ FilterResult HostDeviceTransfer::filter() {
     if (initiator_ == CopyInitiator::CE) {
         return FilterResult::pass();
     }
+    if (initiator_ == CopyInitiator::TMA) {
+        auto tma = Testcase::filterSupportsTMA();
+        if (!tma) return tma;
+    }
     return filterBounceBufferConfComputeEnabled();
 }
 
@@ -67,9 +71,7 @@ MemcpyInitiator* HostDeviceTransfer::createMemcpyInitiator() const {
     switch (initiator_) {
         case CopyInitiator::CE:  return new MemcpyInitiatorCE();
         case CopyInitiator::SM:  return new MemcpyInitiatorSM();
-        case CopyInitiator::TMA:
-            ASSERT(false && "TMA not supported for host-device transfers");
-            return nullptr;
+        case CopyInitiator::TMA: return new MemcpyInitiatorTMA();
         default:
             ASSERT(false && "Unknown CopyInitiator");
             return nullptr;
@@ -93,9 +95,7 @@ std::string HostDeviceTransfer::generateKey(CopyInitiator initiator, Direction d
     switch (initiator) {
         case CopyInitiator::CE:  result += "ce"; break;
         case CopyInitiator::SM:  result += "sm"; break;
-        case CopyInitiator::TMA:
-            ASSERT(false && "TMA not supported for host-device transfers");
-            break;
+        case CopyInitiator::TMA: result += "tma"; break;
         default:
             ASSERT(false && "Unknown CopyInitiator");
             break;
@@ -150,7 +150,7 @@ std::string HostDeviceTransfer::generateDesc(CopyInitiator initiator, Direction 
         case CopyInitiator::CE:  result += " CE memcpy using cuMemcpyAsync"; break;
         case CopyInitiator::SM:  result += " SM memcpy using a copy kernel"; break;
         case CopyInitiator::TMA:
-            ASSERT(false && "TMA not supported for host-device transfers");
+            result += " TMA memcpy using cp.async.bulk";
             break;
         default:
             ASSERT(false && "Unknown CopyInitiator");
@@ -304,7 +304,7 @@ FilterResult DeviceToDeviceTransfer::filter() {
         if (!tma) return tma;
     }
     if (initiatorUsesHandleBuffers(initiator_))
-        return Testcase::filterSupportsHandleCopy();
+        return Testcase::filterSupportsHandleCopy(initiator_);
     return FilterResult::pass();
 }
 
@@ -349,7 +349,7 @@ static std::string multiDomainD2DNote() {
 std::string DeviceToDeviceTransfer::generateDesc(CopyInitiator initiator, AccessType accessType) {
     std::string result = "\tMeasures bandwidth of ";
     switch (initiator) {
-        case CopyInitiator::CE:  result += "CE copies (cuMemcpyAsync)"; break;
+        case CopyInitiator::CE:  result += "CE copies (cuMemcpyAsync, or cuFabricCpyBatchAsync for Handle/LE)"; break;
         case CopyInitiator::SM:  result += "a copy kernel"; break;
         case CopyInitiator::TMA: result += "TMA copies"; break;
     }
@@ -359,7 +359,7 @@ std::string DeviceToDeviceTransfer::generateDesc(CopyInitiator initiator, Access
     } else {
         result += "Write tests launch a copy from the target device to the peer using the target's context.";
     }
-    if (initiator == CopyInitiator::TMA) {
+    if (initiator == CopyInitiator::CE || initiator == CopyInitiator::TMA) {
         result += std::string("\n\t") + handlePeerBufferConventionNote();
     }
     if (initiator == CopyInitiator::CE) {
@@ -455,7 +455,7 @@ FilterResult DeviceToDeviceBidirTransfer::filter() {
         if (!tma) return tma;
     }
     if (initiatorUsesHandleBuffers(initiator_))
-        return Testcase::filterSupportsHandleCopy();
+        return Testcase::filterSupportsHandleCopy(initiator_);
     return FilterResult::pass();
 }
 
@@ -489,7 +489,7 @@ std::string DeviceToDeviceBidirTransfer::generateKey(CopyInitiator initiator, Ac
 std::string DeviceToDeviceBidirTransfer::generateDesc(CopyInitiator initiator, AccessType accessType) {
     std::string result;
     if (initiator == CopyInitiator::CE) {
-        result = "\tMeasures bandwidth of CE copies (cuMemcpyAsync)\n"
+        result = "\tMeasures bandwidth of CE copies (cuMemcpyAsync, or cuFabricCpyBatchAsync for Handle/LE)\n"
                  "\tbetween each pair of accessible peers.\n"
                  "\tA copy in the opposite direction of the measured copy is run simultaneously but not measured.\n\t";
     } else if (initiator == CopyInitiator::SM) {
@@ -503,7 +503,7 @@ std::string DeviceToDeviceBidirTransfer::generateDesc(CopyInitiator initiator, A
     result += (accessType == AccessType::Read)
         ? "Read tests launch a copy from the peer device to the target using the target's context."
         : "Write tests launch a copy from the target device to the peer using the target's context.";
-    if (initiator == CopyInitiator::TMA) {
+    if (initiator == CopyInitiator::CE || initiator == CopyInitiator::TMA) {
         result += std::string("\n\t") + handlePeerBufferConventionNote();
     }
     if (initiator == CopyInitiator::CE) {
@@ -1082,22 +1082,37 @@ static std::vector<std::unique_ptr<LocalizedDeviceBuffer>> allocateLocalizedBuff
     return bufs;
 }
 
-// Allocate N peer buffers on `peerDevice`, one per locality domain, using
-// localized VMM.
-static void allocateLocalizedPeerBuffers(
-        unsigned long long size, int peerDevice,
+// Allocate N peer buffers on `peerDevice`, one per locality domain.
+// Handle mode uses a locality-pinned LE; raw mode uses localized VMM.
+static bool allocateLocalizedPeerBuffers(
+        unsigned long long size, int peerDevice, bool useHandle,
         const std::vector<unsigned int>& nodeIndices,
         std::vector<std::unique_ptr<MemcpyBuffer>>& peerBufs) {
     peerBufs.clear();
     peerBufs.reserve(nodeIndices.size());
     for (unsigned int node : nodeIndices) {
-        peerBufs.push_back(std::make_unique<LocalizedDeviceBuffer>(
-            size, peerDevice, node));
+        if (useHandle) {
+#ifdef NVBW_HAVE_LE_API
+            auto le = std::make_unique<LogicalEndpointBuffer>(size, peerDevice, node);
+            if (!le->isReady()) {
+                peerBufs.clear();
+                return false;
+            }
+            peerBufs.push_back(std::move(le));
+#else
+            return false;
+#endif
+        } else {
+            peerBufs.push_back(std::make_unique<LocalizedDeviceBuffer>(
+                size, peerDevice, node));
+        }
     }
+    return true;
 }
 
-static const char* localizedCeCopyPathLabel() {
-    return "cuMemcpyAsync (CE) + VMM localized alloc";
+static const char* localizedCeCopyPathLabel(bool useHandle) {
+    return useHandle ? "cuFabricCpyBatchAsync (CE) + locality-pinned LE"
+                     : "cuMemcpyAsync (CE) + VMM localized alloc";
 }
 #endif  // NVBW_HAVE_UGPU_MEMORY_NODE_SPLIT
 
@@ -1138,10 +1153,22 @@ LocalizedGreenContexts& localizedGreenContextsForDevice(int deviceId, unsigned i
 }  // namespace
 #endif
 
+bool DeviceLocalCopyTransfer::useHandleBuffers() const {
+    return gSettings.bufferTypeUserOverride && initiatorUsesHandleBuffers(initiator_);
+}
+
 FilterResult DeviceLocalCopyTransfer::filter() {
     if (initiator_ == CopyInitiator::TMA) {
         auto tma = Testcase::filterSupportsTMA();
         if (!tma) return tma;
+    }
+    if (useHandleBuffers()) {
+        auto h = Testcase::filterSupportsHandleCopy(initiator_);
+        if (!h) return h;
+        // Local Handle copies put/get on the LE owner device. Waiving here is
+        // right only because the user asked for Handle buffers; with raw pointers
+        // the test still runs on systems without owner-device access.
+        return Testcase::filterSupportsLeOwnerDeviceAccess();
     }
     return FilterResult::pass();
 }
@@ -1183,23 +1210,28 @@ std::string DeviceLocalCopyTransfer::generateDesc(CopyInitiator initiator) {
     static const std::string deviceLocalCopyNote =
         "\n\tReported bandwidth counts device-memory traffic as 2*size (read + write); "
         "each byte crosses the memory interface twice.";
-    // Unlike the peer TMA tests, these always stay on raw pointers: a same-device
-    // LE destination sends the copy out through the switch and back, which is not
-    // local bandwidth.
-    static const std::string rawOnlyNote =
-        "\n\tAlways uses raw pointers, since a Handle destination owned by the "
-        "copying device would loop back through the switch.";
+    // Unlike the peer CE/TMA tests, these stay on raw pointers under the Rubin
+    // Handle default: a same-device LE destination sends the copy out through
+    // the switch and back, which is not local bandwidth.
+    static const std::string handleOptInNote =
+        "\n\tRaw pointers are used unless --force-le-variant is given explicitly, "
+        "since the Handle destination is owned by the copying device and loops "
+        "back through the switch.";
     switch (initiator) {
         case CopyInitiator::CE:
-            return "\tMeasures bandwidth of CE copies (cuMemcpyAsync) between device buffers "
-                   "local to the GPU."
-                   + deviceLocalCopyNote + rawOnlyNote + multiDomainNote;
+            return "\tMeasures bandwidth of CE copies between device buffers local to the GPU.\n"
+                   "\tRaw mode uses cuMemcpyAsync; Handle mode uses cuFabricCpyBatchAsync.\n"
+                   "\tWith --force-le-variant (Handle), destination is a Logical Endpoint and source "
+                   "is a raw device pointer (ptr->LE; LE-LE unsupported)."
+                   + deviceLocalCopyNote + handleOptInNote + multiDomainNote;
         case CopyInitiator::SM:
             return "\tMeasures bandwidth of a copy kernel between device buffers local to the GPU."
                    + deviceLocalCopyNote + multiDomainNote;
         case CopyInitiator::TMA:
-            return "\tMeasures bandwidth of TMA copies between device buffers local to the GPU."
-                   + deviceLocalCopyNote + rawOnlyNote + multiDomainNote + "\n";
+            return "\tMeasures bandwidth of TMA copies between device buffers local to the GPU.\n"
+                   "\tWith --force-le-variant, destination is a locality-pinned Logical Endpoint "
+                   "per uGPU domain (same concurrent split as raw; ptr->LE)."
+                   + deviceLocalCopyNote + handleOptInNote + multiDomainNote + "\n";
         default:
             ASSERT(false && "unsupported initiator for DeviceLocalCopyTransfer");
             return "";
@@ -1235,59 +1267,134 @@ void DeviceLocalCopyTransfer::run(unsigned long long size, unsigned long long lo
         return memcpyInstance.doMemcpy(deviceBuffer2, deviceBuffer1);
     };
 
-    for (int deviceId = 0; deviceId < deviceCount; deviceId++) {
-#ifdef NVBW_HAVE_UGPU_MEMORY_NODE_SPLIT
-        int numDomains = 0;
-        if (shouldLocalize(deviceId, numDomains) && size % numDomains == 0) {
-            // Split both buffers across all locality domains and drive every
-            // locality domain's copy concurrently, reporting one combined
-            // bandwidth number.
-            MemcpyOperation splitMemcpy(loopCount, createMemcpyInitiator(),
-                                         ContextPreference::PREFER_SRC_CONTEXT,
-                                         MemcpyOperation::TOTAL_BW);
-            splitMemcpy.setBandwidthScale(2.0);
-            SplitLocalizedDeviceBuffer srcBuf(size, deviceId, numDomains);
-            SplitLocalizedDeviceBuffer dstBuf(size, deviceId, numDomains);
-            LocalizedGreenContexts& greenCtxs =
-                localizedGreenContextsForDevice(deviceId, numDomains);
-
-            std::vector<std::unique_ptr<LocalizedBufferChunkView>> srcViews, dstViews;
-            std::vector<const MemcpyBuffer*> srcBuffers, dstBuffers;
-            for (int d = 0; d < numDomains; d++) {
-                srcViews.push_back(
-                    std::make_unique<LocalizedBufferChunkView>(srcBuf, d, &greenCtxs));
-                dstViews.push_back(
-                    std::make_unique<LocalizedBufferChunkView>(dstBuf, d, &greenCtxs));
-                srcBuffers.push_back(srcViews.back().get());
-                dstBuffers.push_back(dstViews.back().get());
-            }
-
-            bandwidthValues.value(0, deviceId) =
-                splitMemcpy.doMemcpy(srcBuffers, dstBuffers);
-            // splitMemcpy is per-device; record before it goes out of scope.
-            recordStability(bandwidthValues, splitMemcpy);
-            continue;
+    const bool useHandle = useHandleBuffers();
+    if (useHandle) {
+#ifdef NVBW_HAVE_LE_API
+        LEBufferStrategy leStrategy;
+        if (!leStrategy.isSupported()) {
+            output->setTestcaseStatusAndAddIfNeeded(key, NVB_WAIVED,
+                leStrategy.getLabel() + " buffer not supported");
+            return;
         }
-        if (numDomains >= 2) {
-            // size isn't evenly divisible by numDomains: fall back to today's
-            // domain-0-only behavior for this data point rather than dropping
-            // localization entirely.
-            VERBOSE << "[" << key << "] size=" << size << " not divisible by "
-                    << numDomains << " domains on device " << deviceId
-                    << "; reporting domain-0-only bandwidth\n";
-            LocalizedDeviceBuffer deviceBuffer1(size, deviceId, 0);
-            LocalizedDeviceBuffer deviceBuffer2(size, deviceId, 0);
+
+        // Mirror the raw uGPU split path: locality-pinned LE per domain, concurrent
+        // copies, TOTAL_BW aggregate. Src stays SplitLocalized VMM; dst is one LE
+        // bound to fabric memory pinned to that same domain.
+        for (int deviceId = 0; deviceId < deviceCount; deviceId++) {
+#ifdef NVBW_HAVE_UGPU_MEMORY_NODE_SPLIT
+            int numDomains = 0;
+            if (shouldLocalize(deviceId, numDomains) && size % numDomains == 0) {
+                MemcpyOperation splitMemcpy(loopCount, createMemcpyInitiator(),
+                                             ContextPreference::PREFER_SRC_CONTEXT,
+                                             MemcpyOperation::TOTAL_BW);
+                splitMemcpy.setBandwidthScale(2.0);
+                SplitLocalizedDeviceBuffer srcBuf(size, deviceId, numDomains);
+                LocalizedGreenContexts& greenCtxs =
+                    localizedGreenContextsForDevice(deviceId, numDomains);
+
+                const size_t chunkSize = srcBuf.getChunkSize();
+                std::vector<std::unique_ptr<LocalizedBufferChunkView>> srcViews;
+                std::vector<std::unique_ptr<LogicalEndpointBuffer>> dstLEs;
+                std::vector<const MemcpyBuffer*> srcBuffers, dstBuffers;
+                bool allReady = true;
+                for (int d = 0; d < numDomains; d++) {
+                    srcViews.push_back(
+                        std::make_unique<LocalizedBufferChunkView>(srcBuf, d, &greenCtxs));
+                    dstLEs.push_back(std::make_unique<LogicalEndpointBuffer>(
+                        chunkSize, deviceId, d));
+                    if (!enableLePairAccess(*srcViews.back(), *dstLEs.back())) {
+                        allReady = false;
+                        break;
+                    }
+                    srcBuffers.push_back(srcViews.back().get());
+                    dstBuffers.push_back(dstLEs.back().get());
+                }
+                if (!allReady) continue;
+
+                bandwidthValues.value(0, deviceId) =
+                    splitMemcpy.doMemcpy(srcBuffers, dstBuffers);
+                // splitMemcpy is per-device; record before it goes out of scope.
+                recordStability(bandwidthValues, splitMemcpy);
+                continue;
+            }
+            if (numDomains >= 2) {
+                VERBOSE << "[" << key << "] size=" << size << " not divisible by "
+                        << numDomains << " domains on device " << deviceId
+                        << "; reporting domain-0-only Handle bandwidth\n";
+                LocalizedDeviceBuffer srcBuf(size, deviceId, 0);
+                LogicalEndpointBuffer dstLE(size, deviceId, 0);
+                if (!enableLePairAccess(srcBuf, dstLE)) continue;
+                bandwidthValues.value(0, deviceId) =
+                    memcpyInstance.doMemcpy(srcBuf, dstLE);
+                continue;
+            }
+#endif
+            DeviceBuffer srcBuf(size, deviceId);
+            LogicalEndpointBuffer dstLE(size, deviceId);
+            if (!enableLePairAccess(srcBuf, dstLE)) continue;
+            bandwidthValues.value(0, deviceId) =
+                memcpyInstance.doMemcpy(srcBuf, dstLE);
+        }
+#else
+        output->setTestcaseStatusAndAddIfNeeded(key, NVB_WAIVED,
+            "Logical Endpoint buffer not supported");
+        return;
+#endif
+    } else {
+        for (int deviceId = 0; deviceId < deviceCount; deviceId++) {
+#ifdef NVBW_HAVE_UGPU_MEMORY_NODE_SPLIT
+            int numDomains = 0;
+            if (shouldLocalize(deviceId, numDomains) && size % numDomains == 0) {
+                // Split both buffers across all locality domains and drive every
+                // locality domain's copy concurrently, reporting one combined
+                // bandwidth number.
+                MemcpyOperation splitMemcpy(loopCount, createMemcpyInitiator(),
+                                             ContextPreference::PREFER_SRC_CONTEXT,
+                                             MemcpyOperation::TOTAL_BW);
+                splitMemcpy.setBandwidthScale(2.0);
+                SplitLocalizedDeviceBuffer srcBuf(size, deviceId, numDomains);
+                SplitLocalizedDeviceBuffer dstBuf(size, deviceId, numDomains);
+                LocalizedGreenContexts& greenCtxs =
+                    localizedGreenContextsForDevice(deviceId, numDomains);
+
+                std::vector<std::unique_ptr<LocalizedBufferChunkView>> srcViews, dstViews;
+                std::vector<const MemcpyBuffer*> srcBuffers, dstBuffers;
+                for (int d = 0; d < numDomains; d++) {
+                    srcViews.push_back(
+                        std::make_unique<LocalizedBufferChunkView>(srcBuf, d, &greenCtxs));
+                    dstViews.push_back(
+                        std::make_unique<LocalizedBufferChunkView>(dstBuf, d, &greenCtxs));
+                    srcBuffers.push_back(srcViews.back().get());
+                    dstBuffers.push_back(dstViews.back().get());
+                }
+
+                bandwidthValues.value(0, deviceId) =
+                    splitMemcpy.doMemcpy(srcBuffers, dstBuffers);
+                // splitMemcpy is per-device; record before it goes out of scope.
+                recordStability(bandwidthValues, splitMemcpy);
+                continue;
+            }
+            if (numDomains >= 2) {
+                // size isn't evenly divisible by numDomains: fall back to today's
+                // domain-0-only behavior for this data point rather than dropping
+                // localization entirely.
+                VERBOSE << "[" << key << "] size=" << size << " not divisible by "
+                        << numDomains << " domains on device " << deviceId
+                        << "; reporting domain-0-only bandwidth\n";
+                LocalizedDeviceBuffer deviceBuffer1(size, deviceId, 0);
+                LocalizedDeviceBuffer deviceBuffer2(size, deviceId, 0);
+
+                bandwidthValues.value(0, deviceId) =
+                    measureBandwidth(deviceBuffer1, deviceBuffer2);
+                continue;
+            }
+#endif
+            DeviceBuffer deviceBuffer1(size, deviceId);
+            DeviceBuffer deviceBuffer2(size, deviceId);
 
             bandwidthValues.value(0, deviceId) =
                 measureBandwidth(deviceBuffer1, deviceBuffer2);
-            continue;
         }
-#endif
-        DeviceBuffer deviceBuffer1(size, deviceId);
-        DeviceBuffer deviceBuffer2(size, deviceId);
-
-        bandwidthValues.value(0, deviceId) =
-            measureBandwidth(deviceBuffer1, deviceBuffer2);
     }
 
     recordStability(bandwidthValues, memcpyInstance);
@@ -1423,6 +1530,39 @@ void DeviceLocalReadSM::run(unsigned long long size, unsigned long long loopCoun
     output->addTestcaseResults(bandwidthValues, "memcpy SM local GPU(column) read-only bandwidth (GB/s)");
 }
 
+void DeviceLocalReadTMA::run(unsigned long long size, unsigned long long loopCount) {
+    PeerValueMatrix<double> bandwidthValues(1, deviceCount, key);
+    MemcpyOperation memcpyInstance(loopCount, new MemcpyInitiatorTMAReadOnly());
+#ifdef NVBW_HAVE_UGPU_MEMORY_NODE_SPLIT
+    // Measured buffer is src, so the kernel runs in the src chunk's green context.
+    MemcpyOperation splitMemcpy(loopCount, new MemcpyInitiatorTMAReadOnly(),
+                                ContextPreference::PREFER_SRC_CONTEXT,
+                                MemcpyOperation::TOTAL_BW);
+#endif
+
+    for (int deviceId = 0; deviceId < deviceCount; deviceId++) {
+#ifdef NVBW_HAVE_UGPU_MEMORY_NODE_SPLIT
+        double localizedBw = 0.0;
+        if (runLocalizedReadOnlySM(splitMemcpy, key, deviceId, size, localizedBw)) {
+            bandwidthValues.value(0, deviceId) = localizedBw;
+            continue;
+        }
+#endif
+        DeviceBuffer srcBuffer(size, deviceId);
+        // Read-only test: allocate minimal destination buffer (not actually used)
+        DeviceBuffer dstBuffer(sizeof(unsigned), deviceId);
+
+        bandwidthValues.value(0, deviceId) = memcpyInstance.doMemcpy(srcBuffer, dstBuffer);
+    }
+
+#ifdef NVBW_HAVE_UGPU_MEMORY_NODE_SPLIT
+    recordStability(bandwidthValues, splitMemcpy, memcpyInstance);
+#else
+    recordStability(bandwidthValues, memcpyInstance);
+#endif
+    output->addTestcaseResults(bandwidthValues, "memcpy TMA local GPU(column) read-only bandwidth (GB/s)");
+}
+
 void DeviceLocalWriteSM::run(unsigned long long size, unsigned long long loopCount) {
     PeerValueMatrix<double> bandwidthValues(1, deviceCount, key);
     MemcpyOperation memcpyInstance(loopCount, new MemcpyInitiatorSMWriteOnly());
@@ -1488,13 +1628,25 @@ struct LocalizedCeDirection {
     std::vector<std::unique_ptr<MemcpyBuffer>> peerBufs;
 };
 
-// Callers reverse the two devices to build the opposite direction of a
-// bidirectional pair.
+// peerDev is the side that gets a Handle in Handle mode, so callers reverse the two
+// devices for the opposite direction to land one Handle on each.
 static bool buildLocalizedCeDirection(unsigned long long size, int localDev, int peerDev,
+                                      bool useHandle,
                                       const std::vector<unsigned int>& nodeIndices,
                                       LocalizedCeDirection& accessDirection) {
     accessDirection.localBufs = allocateLocalizedBuffers(size, localDev, nodeIndices);
-    allocateLocalizedPeerBuffers(size, peerDev, nodeIndices, accessDirection.peerBufs);
+    if (!allocateLocalizedPeerBuffers(size, peerDev, useHandle, nodeIndices,
+                                      accessDirection.peerBufs))
+        return false;
+
+    if (useHandle) {
+#ifdef NVBW_HAVE_LE_API
+        auto* peerLE = dynamic_cast<LogicalEndpointBuffer*>(accessDirection.peerBufs[0].get());
+        return peerLE && enableLePairAccess(*accessDirection.localBufs[0], *peerLE);
+#else
+        return false;
+#endif
+    }
     return accessDirection.localBufs[0]->enablePeerAccess(*accessDirection.peerBufs[0]);
 }
 
@@ -1516,9 +1668,11 @@ static bool runLocalizedConcurrentCeDirections(
     if (localityDomains == 0 || directionCount == 0) return false;
     const int streamCount = directionCount * localityDomains;
 
+    const bool useHandle = initiatorUsesHandleBuffers(CopyInitiator::CE);
+
     if (gSettings.verbose) {
         VERBOSE << "[" << verboseTag << " src=" << ctxDev << " dst=" << peerDev << "] "
-                << "buffer memory node placement (raw):\n";
+                << "buffer memory node placement (" << (useHandle ? "Handle" : "raw") << "):\n";
         for (int d = 0; d < directionCount; d++) {
             for (int i = 0; i < localityDomains; i++) {
                 std::string idx = (directionCount > 1 ? "dir" + std::to_string(d) : std::string()) +
@@ -1553,13 +1707,15 @@ static bool runLocalizedConcurrentCeDirections(
 
     CU_ASSERT(cuCtxSetCurrent(ctxDevPrimaryCtx));
 
-    CUresult peerAccess = cuCtxEnablePeerAccess(peerPrimaryCtx, 0);
-    if (peerAccess != CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED) CU_ASSERT(peerAccess);
-    if (directionCount > 1) {
-        CU_ASSERT(cuCtxSetCurrent(peerPrimaryCtx));
-        peerAccess = cuCtxEnablePeerAccess(ctxDevPrimaryCtx, 0);
-        if (peerAccess != CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED) CU_ASSERT(peerAccess);
-        CU_ASSERT(cuCtxSetCurrent(ctxDevPrimaryCtx));
+    if (!useHandle) {
+        CUresult r = cuCtxEnablePeerAccess(peerPrimaryCtx, 0);
+        if (r != CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED) CU_ASSERT(r);
+        if (directionCount > 1) {
+            CU_ASSERT(cuCtxSetCurrent(peerPrimaryCtx));
+            r = cuCtxEnablePeerAccess(ctxDevPrimaryCtx, 0);
+            if (r != CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED) CU_ASSERT(r);
+            CU_ASSERT(cuCtxSetCurrent(ctxDevPrimaryCtx));
+        }
     }
 
     auto orderedFor = [&](int i) {
@@ -1569,14 +1725,15 @@ static bool runLocalizedConcurrentCeDirections(
                                                 *accessDirection.peerBufs[node]);
     };
 
+    MemcpyInitiatorCE ceInitiator;
     auto submitCopyOn = [&](int i, CUstream stream) {
         auto [memcpySrc, memcpyDst] = orderedFor(i);
-        submitLocalizedCeCopy(*memcpySrc, *memcpyDst, size, stream);
+        submitLocalizedCeCopy(ceInitiator, useHandle, *memcpySrc, *memcpyDst, size, stream);
     };
 
     if (gSettings.verbose) {
         VERBOSE << "[" << verboseTag << " src=" << ctxDev << " dst=" << peerDev
-                << "] copy path: " << localizedCeCopyPathLabel()
+                << "] copy path: " << localizedCeCopyPathLabel(useHandle)
                 << ", " << streamCount << " concurrent streams\n";
     }
 
@@ -1585,7 +1742,7 @@ static bool runLocalizedConcurrentCeDirections(
         for (int i = 0; i < streamCount; i++) {
             CU_ASSERT(cuCtxSetCurrent(streamContexts[i]));
             auto [memcpySrc, memcpyDst] = orderedFor(i);
-            prepareLocalizedConcurrentCeCopy(*memcpySrc, *memcpyDst, size);
+            prepareLocalizedConcurrentCeCopy(*memcpySrc, *memcpyDst, size, useHandle);
         }
         CU_ASSERT(cuCtxSetCurrent(ctxDevPrimaryCtx));
     }
@@ -1600,7 +1757,7 @@ static bool runLocalizedConcurrentCeDirections(
         for (int i = 0; i < streamCount; i++) {
             CU_ASSERT(cuCtxSetCurrent(streamContexts[i]));
             auto [memcpySrc, memcpyDst] = orderedFor(i);
-            verifyLocalizedConcurrentCeCopy(*memcpySrc, *memcpyDst, size);
+            verifyLocalizedConcurrentCeCopy(*memcpySrc, *memcpyDst, size, useHandle);
         }
     }
 
@@ -1637,13 +1794,14 @@ static bool runLocalizedConcurrentCeD2D(const std::string &key, int srcDeviceId,
     }
 
     const std::vector<unsigned int> nodeIndices = localizedNodeIndices(srcDomains);
+    const bool useHandle = initiatorUsesHandleBuffers(CopyInitiator::CE);
 
     std::vector<LocalizedCeDirection> directions(bidirectional ? 2 : 1);
-    if (!buildLocalizedCeDirection(size, srcDeviceId, dstDeviceId, nodeIndices,
+    if (!buildLocalizedCeDirection(size, srcDeviceId, dstDeviceId, useHandle, nodeIndices,
                                    directions[0]))
         return false;
     if (bidirectional &&
-        !buildLocalizedCeDirection(size, dstDeviceId, srcDeviceId, nodeIndices,
+        !buildLocalizedCeDirection(size, dstDeviceId, srcDeviceId, useHandle, nodeIndices,
                                    directions[1]))
         return false;
 

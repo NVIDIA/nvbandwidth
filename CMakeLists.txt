@@ -7,7 +7,7 @@ if(DEFINED CMAKE_CUDA_ARCHITECTURES)
 endif()
 
 project(nvbandwidth
-    VERSION 0.11.0
+    VERSION 1.0.0
     LANGUAGES CUDA CXX)
 
 configure_file(
@@ -75,6 +75,24 @@ int main() {
 " NVBW_HAVE_LE_DEVICE_ATTRS)
 if(NVBW_HAVE_LE_DEVICE_ATTRS)
     add_compile_definitions(NVBW_HAVE_LE_DEVICE_ATTRS)
+endif()
+
+# cuFabricCpyBatchAsync is the CE path for Handle (LE) copies. Require the
+# toolkit declaration (CUDA 13.5+); older headers waive CE+Handle at runtime.
+check_cxx_source_compiles("
+#include <cuda.h>
+int main() {
+    CUDA_FABRIC_COPY_BATCH_OP op = {};
+    (void)cuFabricCpyBatchAsync;
+    (void)op;
+    return 0;
+}
+" NVBW_HAVE_FABRIC_CPY_API)
+if(NVBW_HAVE_FABRIC_CPY_API)
+    add_compile_definitions(NVBW_HAVE_FABRIC_CPY_API)
+    message(STATUS "cuFabricCpyBatchAsync found in cuda.h: CE+Handle enabled.")
+else()
+    message(STATUS "cuFabricCpyBatchAsync not in cuda.h: CE+Handle waived.")
 endif()
 
 # kernels_le_tma.cu has fabric kernels requiring Blackwell or later (sm_100+).

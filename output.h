@@ -102,6 +102,15 @@ class Output {
 
     virtual void addVersionInfo();
 
+    /*
+     * Wall time for the whole run, measured from entry to main so that it
+     * covers driver init, device discovery and kernel preload as well as the
+     * testcases themselves. Reported once, after the last testcase.
+     *
+     * @param seconds - elapsed wall time
+     */
+    virtual void recordSuiteExecutionTime(double seconds);
+
     virtual void printInfo();
 
     // Single-process local GPU listing.
